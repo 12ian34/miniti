@@ -32,11 +32,12 @@ struct TranscriptionLanguageControl: View {
                     }
                 }
             } label: {
-                MinitiControlLabel(role: .secondary) {
+                MinitiControlLabel(role: .secondary, height: nil) {
                     HStack(spacing: MinitiDesignSystem.Spacing.compact) {
                         Text(appState.automaticTranscription ? (compact ? "AUTO" : "automatic") : (compact ? selected.rawValue.uppercased() : selected.displayName))
                         Image(systemName: "chevron.down")
                     }
+                    .frame(minHeight: MinitiDesignSystem.Control.compactHeight)
                 }
             }
             .buttonStyle(.plain)

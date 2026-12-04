@@ -541,6 +541,33 @@ final class TrainingMetricsTests: XCTestCase {
     }
 
     @MainActor
+    func testUnmarkedMicrophoneRecordingNeedsSelfForCoaching() async {
+        let meeting = Meeting(title: "Phone recording", startTime: Date(timeIntervalSince1970: 100),
+            endTime: Date(timeIntervalSince1970: 700),
+            segments: [TranscriptSegment(text: "Um, could you send the notes?", speaker: 1000,
+                timestamp: 1, isFinal: true, sourceRaw: TranscriptSource.microphone.rawValue)])
+        let store = CoachingOverviewStore()
+        store.refreshIfNeeded(meetings: [meeting]); await store.settle()
+        XCTAssertTrue(store.rows.isEmpty)
+        XCTAssertEqual(store.homeTotals.count, 1)
+        XCTAssertEqual(store.homeCoaching.coveredMeetings, 0)
+        XCTAssertEqual(store.homeCoaching.topFillerDisplay, "unavailable")
+        meeting.selfSpeakerIDs = [1000]
+        store.refreshIfNeeded(meetings: [meeting]); await store.settle()
+        XCTAssertEqual(store.rows.count, 1)
+        XCTAssertEqual(store.homeCoaching.coveredMeetings, 1)
+    }
+
+    func testTopFillerDistinguishesMissingCoverageFromZero() {
+        let unavailable = HomeStats.FillerStats(topFiller: nil, topFillerMeetings: 0, perMeeting: nil,
+            questionsAsked: 2, coveredMeetings: 1, fillerMeetings: 0)
+        XCTAssertEqual(unavailable.topFillerDisplay, "unavailable")
+        let zero = HomeStats.FillerStats(topFiller: nil, topFillerMeetings: 0, perMeeting: 0,
+            questionsAsked: 2, coveredMeetings: 1, fillerMeetings: 1)
+        XCTAssertEqual(zero.topFillerDisplay, "none")
+    }
+
+    @MainActor
     func testHomePersonalMetricsNeverSubstituteRemoteSpeaker() async {
         let meeting = Meeting(title: "remote only", startTime: Date(timeIntervalSince1970: 100),
             endTime: Date(timeIntervalSince1970: 700),

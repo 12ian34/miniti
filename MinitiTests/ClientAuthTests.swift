@@ -3696,6 +3696,24 @@ final class SigningDefaultsGate: UserDefaults, @unchecked Sendable {
 }
 
 final class HomeSetupPolicyTests: XCTestCase {
+    #if os(iOS)
+    @MainActor func testCollapsingSetupWithoutCalendarSelectsAvailableStats() {
+        let state = AppState()
+        let home = state.homeSetupState
+        let original = (home.mainContentRaw, home.hidden, home.dismissed, home.statsHidden, home.calendarHidden)
+        defer {
+            home.mainContentRaw = original.0; home.hidden = original.1; home.dismissed = original.2
+            home.statsHidden = original.3; home.calendarHidden = original.4
+        }
+        state.isGoogleCalendarConnected = false
+        home.statsHidden = false
+        state.setHomeSetupCollapsed(false)
+        state.setHomeSetupCollapsed(true)
+        XCTAssertTrue(state.isHomeStatsVisible)
+        XCTAssertFalse(state.isHomeCalendarVisible)
+    }
+    #endif
+
     @MainActor func testHomeCalendarPresentationPreservesAutomationAndPlatformBehavior() {
         let state = AppState()
         let original = (state.hasCompletedOnboarding, state.appMode, state.homeSetupHidden,
@@ -3725,6 +3743,7 @@ final class HomeSetupPolicyTests: XCTestCase {
         XCTAssertTrue(state.isHomeCalendarVisible)
         XCTAssertFalse(state.isHomeSetupExpanded)
         #else
+        state.isGoogleCalendarConnected = true
         state.setHomeSetupDismissed(false)
         XCTAssertTrue(state.isHomeSetupExpanded)
         XCTAssertFalse(state.isHomeCalendarVisible)

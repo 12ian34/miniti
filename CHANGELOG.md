@@ -3,21 +3,20 @@
 ### Unreleased - v3.12.0
 
 - new: (iOS) view your recording stats from home
+- new: (macOS) select a Coaching chart point to see its date and value
+- new: (macOS and iOS) change transcription language during a meeting without starting a new recording
+- new: (macOS and iOS) Automatic transcribes mixed-language calls with cloud transcription
 - improvement: (macOS and iOS) home stats include Apple Watch recordings and only count your own questions and fillers
 - improvement: (macOS) history search stays visible while you scroll
 - improvement: (macOS) drag the calendar divider to resize it
-- new: (macOS) select a Coaching chart point to see its date and value
-
 - improvement: (macOS and iOS) history search stays responsive while searching large libraries
 - improvement: (macOS and iOS) finalized transcript is saved every five seconds during recording
-
-- new: (macOS and iOS) change transcription language during a meeting without starting a new recording
-- new: (macOS and iOS) Automatic transcribes mixed-language calls with cloud transcription
 - improvement: (macOS and iOS) speaker names need clearer evidence, and brief speaker splits keep their calendar name
 - improvement: (macOS and iOS) remembered voices require confirmation for ai-named guests in group calls
 - improvement: (macOS and iOS) summaries follow your selected language when a call uses multiple languages
 - improvement: (macOS and iOS) check the language from a quiet prompt when transcription repeatedly struggles
 - improvement: (macOS and iOS) Coaching counts fillers in each segment's language and shows when language coverage is incomplete
+- improvement: (macOS and iOS) personal Coaching uses only your identified speaker; mark yourself in a transcript to include it
 - fix: (macOS) system audio is no longer lost when microphone buffers arrive too slowly
 - fix: (macOS and iOS) a warning appears when a slow connection loses audio or the final transcription cannot finish
 - fix: (macOS) the home shortcut hint now shows ⌘H

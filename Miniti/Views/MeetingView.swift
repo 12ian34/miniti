@@ -867,14 +867,14 @@ private struct HomeCalendarSidebarLayout<Content: View, CalendarContent: View>: 
             .accessibilityValue("\(Int(width)) points")
             .accessibilityAdjustableAction { direction in
                 switch direction {
-                case .increment: setWidth(width + 20)
-                case .decrement: setWidth(width - 20)
+                case .increment: setWidth(preferredWidth + 20)
+                case .decrement: setWidth(preferredWidth - 20)
                 @unknown default: break
                 }
             }
-            .onMoveCommand { direction in
-                if direction == .left { setWidth(width + 20) }
-                if direction == .right { setWidth(width - 20) }
+            .onKeyPress(keys: [.leftArrow, .rightArrow]) { press in
+                setWidth(preferredWidth + (press.key == .leftArrow ? 20 : -20))
+                return .handled
             }
             .contextMenu {
                 Button("Reset calendar width") { setWidth(MinitiDesignSystem.HomeSetup.calendarSidebarWidth) }

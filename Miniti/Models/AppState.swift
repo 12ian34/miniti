@@ -1238,7 +1238,7 @@ final class AppState: ObservableObject {
             if !newValue { homeSetupState.mainContent = .setup }
             else if wasSetup {
                 #if os(iOS)
-                homeSetupState.mainContent = .calendar
+                homeSetupState.mainContent = isGoogleCalendarConnected ? .calendar : (homeSetupState.statsHidden ? .none : .stats)
                 #else
                 homeSetupState.mainContent = homeSetupState.statsHidden ? .none : .stats
                 #endif

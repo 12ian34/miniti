@@ -1,12 +1,13 @@
 - new: view your recording stats from home
-- improvement: home stats include Apple Watch recordings and only count your own questions and fillers
-- improvement: history search stays responsive while searching large libraries.
-- improvement: finalized transcript is saved every five seconds during recording.
 - new: change transcription language during a meeting without starting a new recording
 - new: Automatic transcribes mixed-language calls with cloud transcription
+- improvement: home stats include Apple Watch recordings and only count your own questions and fillers
+- improvement: history search stays responsive while searching large libraries
+- improvement: finalized transcript is saved every five seconds during recording
 - improvement: speaker names need clearer evidence, and brief speaker splits keep their calendar name
 - improvement: remembered voices require confirmation for ai-named guests in group calls
 - improvement: summaries follow your selected language when a call uses multiple languages
 - improvement: check the language from a quiet prompt when transcription repeatedly struggles
 - improvement: Coaching counts fillers in each segment's language and shows when language coverage is incomplete
+- improvement: personal Coaching uses only your identified speaker; mark yourself in a transcript to include it
 - fix: a warning appears when a slow connection loses audio or the final transcription cannot finish

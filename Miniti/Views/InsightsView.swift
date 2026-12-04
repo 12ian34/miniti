@@ -2321,7 +2321,7 @@ final class CoachingOverviewStore: ObservableObject {
         let meetings = input.filter { seen.insert($0.id).inserted }
         let homeMeetings = HomeStats.eligibleMeetings(meetings)
         homeEligibleIDs = Set(homeMeetings.map(\.id))
-        homeTotals = HomeStats.meetingTotals(homeMeetings)
+        homeTotals = HomeStats.totalsForEligibleMeetings(homeMeetings)
         let eligibleIDs = Set(meetings.compactMap { meeting -> UUID? in
             guard meeting.endTime != nil,
                   let duration = meeting.duration,
@@ -2564,6 +2564,11 @@ struct TrainingMainView: View {
                         .foregroundStyle(ColorPalette.Text.muted)
                 }
 
+                Text("Personal coaching covers \(store.rows.count) meetings with your speaker identified. If your voice is not identified in a phone or in-room recording, mark yourself in its transcript.")
+                    .font(.system(size: MinitiDesignSystem.CoachingTypography.size(11)))
+                    .foregroundStyle(ColorPalette.Text.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+
                 coachingTabs
 
                 if store.isComputing && store.rows.isEmpty {
@@ -2578,7 +2583,7 @@ struct TrainingMainView: View {
                 } else if !store.rows.isEmpty {
                     selectedTabContent
                 } else if !store.isComputing {
-                    Text("no meetings with enough data yet. record a meeting longer than 5 seconds to see coaching stats.")
+                    Text("No personal coaching data yet. Coaching needs a finished meeting longer than 5 seconds, transcribed speech and your speaker identified.")
                         .font(.system(size: MinitiDesignSystem.CoachingTypography.size(12), weight: .medium, design: .default))
                         .foregroundStyle(ColorPalette.Text.dim)
                         .padding(.vertical, 20)
@@ -3003,6 +3008,9 @@ struct HomeStats: Equatable {
     struct FillerStats: Equatable {
         let topFiller: String?; let topFillerMeetings: Int; let perMeeting: Int?; let questionsAsked: Int
         let coveredMeetings: Int; let fillerMeetings: Int
+        var topFillerDisplay: String {
+            fillerMeetings == 0 ? "unavailable" : (topFiller.map { "“\($0)”" } ?? "none")
+        }
     }
 
     static func eligibleMeetings(_ meetings: [Meeting]) -> [Meeting] {
@@ -3015,10 +3023,14 @@ struct HomeStats: Equatable {
     }
 
     static func meetingTotals(_ meetings: [Meeting]) -> MeetingTotals {
+        totalsForEligibleMeetings(eligibleMeetings(meetings))
+    }
+
+    static func totalsForEligibleMeetings(_ meetings: [Meeting]) -> MeetingTotals {
         var count = 0
         var seconds: TimeInterval = 0
         var longest: TimeInterval = 0
-        for meeting in eligibleMeetings(meetings) {
+        for meeting in meetings {
             guard let duration = meeting.duration, duration > 0 else { continue }
             count += 1
             seconds += duration
@@ -4133,11 +4145,12 @@ private struct CoachingMetricLineChart: View {
         #endif
         .accessibilityElement(children: .ignore)
         .accessibilityIdentifier("coaching.chart.\(metricLabel)")
-        .accessibilityLabel("\(metricLabel) history, \(accessibilityValue)")
+        .accessibilityLabel("\(metricLabel) history")
+        .accessibilityValue(accessibilityValue)
         #if os(macOS)
-        .onMoveCommand { direction in
-            if direction == .left { moveSelection(-1) }
-            if direction == .right { moveSelection(1) }
+        .onKeyPress(keys: [.leftArrow, .rightArrow]) { press in
+            moveSelection(press.key == .leftArrow ? -1 : 1)
+            return .handled
         }
         .accessibilityAdjustableAction { direction in
             switch direction {
@@ -4173,7 +4186,11 @@ private struct CoachingMetricLineChart: View {
         #endif
         guard let latestPoint = point else { return "Not enough meeting history yet" }
         let date = latestPoint.date.formatted(date: .abbreviated, time: .omitted)
+        #if os(macOS)
         return "Meeting \(Int(latestPoint.meetingIndex)), \(axisLabel(latestPoint.value)) \(unit) on \(date), across \(points.count) meetings"
+        #else
+        return "Latest value \(axisLabel(latestPoint.value)) \(unit) on \(date), across \(points.count) meetings"
+        #endif
     }
 }
 
@@ -4412,9 +4429,15 @@ struct HomeStatsPanel: View {
                     .font(.system(size: readingMetrics.dialogHeadingSize, weight: .semibold))
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: MinitiDesignSystem.Spacing.standard)
-                Button(action: onHide) { MinitiControlLabel(role: .secondary) { Text("hide") } }
+                Button(action: onHide) {
+                    MinitiControlLabel(role: .secondary, height: nil) {
+                        Text("hide").font(.system(size: readingMetrics.dialogBodySize))
+                            .padding(.vertical, MinitiDesignSystem.Spacing.small)
+                    }
+                }
                     .buttonStyle(.plain)
                     .accessibilityLabel("Hide stats")
+                    .help("Hide stats. Select Stats on Home or restore them in Settings, General.")
             }
             if totals.count == 0 {
                 Text("Finish a recording to see your stats here. Recordings from miniti on Mac, iPhone and Apple Watch count when they are in this device's history.")
@@ -4422,7 +4445,7 @@ struct HomeStatsPanel: View {
                     .foregroundStyle(ColorPalette.Text.secondary)
                     .fixedSize(horizontal: false, vertical: true)
             } else {
-                if store.isComputing || store.isBackfilling {
+                if store.isBackfilling {
                     Text("counting your meetings")
                         .font(.system(size: readingMetrics.dialogBodySize))
                         .foregroundStyle(ColorPalette.Text.secondary)
@@ -4431,14 +4454,14 @@ struct HomeStatsPanel: View {
                                          count: readingMetrics.dialogBodySize >= 22 ? 1 : 2),
                           spacing: MinitiDesignSystem.Spacing.standard) {
                     tile("\(totals.count)", label: totals.count == 1 ? "meeting" : "meetings", icon: "calendar", accent: ColorPalette.Text.primary)
-                    tile(HomeStats.formatMinutes(totals.minutes), label: "recorded", icon: "clock", accent: ColorPalette.Accent.blue)
-                    tile(coaching.coveredMeetings == 0 ? "unavailable" : (coaching.topFiller.map { "“\($0)”" } ?? "none"),
+                    tile(HomeStats.formatMinutes(totals.minutes), spoken: HomeStats.spokenMinutes(totals.minutes), label: "recorded", icon: "clock", accent: ColorPalette.Accent.blue)
+                    tile(coaching.topFillerDisplay,
                          label: coaching.topFiller == nil ? "top filler word" : "top filler in \(coaching.topFillerMeetings) meeting\(coaching.topFillerMeetings == 1 ? "" : "s")", icon: "quote.opening", accent: ColorPalette.Coaching.fillers)
                     tile(coaching.perMeeting.map(String.init) ?? "unavailable", label: "fillers per meeting", icon: "waveform", accent: ColorPalette.Coaching.fillers)
                     tile(coaching.coveredMeetings == 0 ? "unavailable" : String(coaching.questionsAsked), label: "questions you asked", icon: "questionmark.bubble", accent: ColorPalette.Coaching.questions)
-                    tile(HomeStats.formatMinutes(totals.longestMinutes), label: "longest meeting", icon: "hourglass", accent: ColorPalette.Accent.purple)
+                    tile(HomeStats.formatMinutes(totals.longestMinutes), spoken: HomeStats.spokenMinutes(totals.longestMinutes), label: "longest meeting", icon: "hourglass", accent: ColorPalette.Accent.purple)
                 }
-                Text("Personal stats cover \(coaching.coveredMeetings) of \(totals.count) meetings with your speaker identified. Filler counts cover \(coaching.fillerMeetings). Mark yourself in a transcript to include a missing meeting. Top filler is the word most often top in a meeting.")
+                Text("Personal stats cover \(coaching.coveredMeetings) of \(totals.count) meetings with your speaker identified. Filler counts cover \(coaching.fillerMeetings). Personal metrics need transcribed speech in a meeting longer than 5 seconds. If your voice is not identified, mark yourself in its transcript. Top filler is the word most often top in a meeting.")
                     .font(.system(size: readingMetrics.dialogBodySize))
                     .foregroundStyle(ColorPalette.Text.secondary)
                     .fixedSize(horizontal: false, vertical: true)
@@ -4450,7 +4473,7 @@ struct HomeStatsPanel: View {
         .accessibilityIdentifier("home.stats.panel")
     }
 
-    private func tile(_ value: String, label: String, icon: String, accent: Color) -> some View {
+    private func tile(_ value: String, spoken: String? = nil, label: String, icon: String, accent: Color) -> some View {
         MinitiCardSurface(style: .inset, contentPadding: MinitiDesignSystem.Spacing.comfortable) {
             VStack(alignment: .leading, spacing: MinitiDesignSystem.Spacing.small) {
                 Image(systemName: icon).foregroundStyle(accent).accessibilityHidden(true)
@@ -4461,5 +4484,6 @@ struct HomeStatsPanel: View {
             .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
         }
         .accessibilityElement(children: .combine)
+        .accessibilityLabel("\(spoken ?? value), \(label)")
     }
 }
