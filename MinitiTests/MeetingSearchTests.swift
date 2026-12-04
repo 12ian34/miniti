@@ -359,6 +359,36 @@ final class MeetingSearchTests: XCTestCase {
     }
 
     @MainActor
+    func testPendingSearchIsNotEmptyAndRemovingOneHitKeepsOthers() async throws {
+        let first = makeMeeting(title: "Alpha review", start: Self.now)
+        let second = makeMeeting(title: "Alpha follow-up", start: Self.now)
+        try context.save()
+        let store = MeetingSearchStore()
+        XCTAssertFalse(store.hasSettled(query: "alpha"))
+        let pending = Task { await store.search(query: "alpha", meetings: [first, second]) }
+        await Task.yield()
+        XCTAssertFalse(store.hasSettled(query: "alpha"))
+        await pending.value
+        XCTAssertTrue(store.hasSettled(query: "alpha"))
+        XCTAssertEqual(store.hits.count, 2)
+        store.remove(id: first.id)
+        XCTAssertEqual(store.hits.map { $0.meeting.id }, [second.id])
+        XCTAssertTrue(store.hasSettled(query: "alpha"))
+        XCTAssertFalse(store.hasSettled(query: "new query"))
+    }
+
+    @MainActor
+    func testDateFilterDoesNotLoadExcludedTranscripts() async throws {
+        let first = makeMeeting(title: "Today", start: Self.now, transcript: ["forecast"])
+        let second = makeMeeting(title: "Old", start: Self.now.addingTimeInterval(-86400 * 60), transcript: ["forecast"])
+        try context.save()
+        let store = MeetingSearchStore()
+        await store.search(query: "on:today forecast", meetings: [first, second], debounce: false, now: Self.now, calendar: Self.utc)
+        XCTAssertEqual(store.hits.map { $0.meeting.id }, [first.id])
+        XCTAssertFalse(MeetingSearchResult.isTranscriptCached(second))
+    }
+
+    @MainActor
     func testSnapshotHistoryBenchmarkAndFilterParity() async throws {
         for count in [10, 100, 1_000] {
             let meetings = (0..<count).map { index in

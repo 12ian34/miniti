@@ -2313,6 +2313,12 @@ final class AppState: ObservableObject {
     private var nextMeetingSaveRevision: UInt64 = 0
     private var latestMeetingSaveRevision: [UUID: UInt64] = [:]
     private var successfulMeetingSaveRevision: [UUID: UInt64] = [:]
+    /// One active checkpoint's immutable persisted text. A context save, edit,
+    /// relationship change or model/context replacement invalidates the baseline.
+    private var checkpointSnapshot: (model: ObjectIdentifier, revision: Int, updatedAt: Date?, values: [PersistedSegmentSnapshot])?
+    private weak var checkpointObservedContext: ModelContext?
+    private var checkpointSaveObserver: AnyCancellable?
+
     /// Meetings the user discarded or deleted from history. Async work that was already in flight
     /// must never write one back.
     private var deletedMeetingIDs: Set<UUID> = []
@@ -9123,17 +9129,33 @@ final class AppState: ObservableObject {
         // the detached diff below; reading a deleted SwiftData model traps.
         let meetingID = payload.meetingID
         guard !isMeetingDeleted(meetingID) else { return true }
-        let existingSnapshots = payload.meeting.segments.map {
-            PersistedSegmentSnapshot(
-                id: $0.id,
-                text: $0.text,
-                speaker: $0.speaker,
-                timestamp: $0.timestamp,
-                sourceRaw: $0.sourceRaw,
-                languageCodeRaw: $0.languageCodeRaw,
-                languageEvidenceRaw: $0.languageEvidenceRaw
-            )
+        if checkpointObservedContext !== modelContext {
+            checkpointSnapshot = nil
+            checkpointObservedContext = modelContext
+            checkpointSaveObserver = NotificationCenter.default.publisher(for: ModelContext.didSave, object: modelContext)
+                .sink { [weak self] _ in
+                    // This is the UI-owned context; save notifications arrive synchronously
+                    // on its main actor, including saves made outside this queue.
+                    MainActor.assumeIsolated { self?.checkpointSnapshot = nil }
+                }
         }
+        let hasUnsavedChanges = modelContext.hasChanges
+        let existingSnapshots: [PersistedSegmentSnapshot]
+        if let cached = checkpointSnapshot, !hasUnsavedChanges,
+           cached.model == ObjectIdentifier(payload.meeting),
+           cached.revision == payload.meeting.transcriptRevision,
+           cached.updatedAt == payload.meeting.updatedAt,
+           cached.values.count == payload.meeting.segments.count {
+            existingSnapshots = cached.values
+        } else {
+            existingSnapshots = payload.meeting.segments.map {
+                PersistedSegmentSnapshot(id: $0.id, text: $0.text, speaker: $0.speaker,
+                    timestamp: $0.timestamp, sourceRaw: $0.sourceRaw,
+                    languageCodeRaw: $0.languageCodeRaw, languageEvidenceRaw: $0.languageEvidenceRaw)
+            }
+        }
+        // Until the commit succeeds, pending context mutations are not a durable baseline.
+        checkpointSnapshot = nil
         let finalSegmentSnapshots = payload.finalSegments
 
         let planSignpostID = OSSignpostID(log: appStatePerformanceLog)
@@ -9180,7 +9202,8 @@ final class AppState: ObservableObject {
             syncPlan.upserts.count,
             syncPlan.deleteIDs.count
         )
-        applySegmentSyncPlan(syncPlan, to: payload.meeting, modelContext: modelContext)
+        applySegmentSyncPlan(syncPlan, to: payload.meeting, modelContext: modelContext,
+                             existingIDs: Set(existingSnapshots.map(\.id)))
 
         if !payload.summary.isEmpty {
             payload.meeting.summaryText = payload.summary
@@ -9232,6 +9255,10 @@ final class AppState: ObservableObject {
         let didSave: Bool
         do {
             try persistenceSaveHandler(modelContext)
+            checkpointSnapshot = (ObjectIdentifier(payload.meeting), payload.meeting.transcriptRevision, payload.meeting.updatedAt,
+                finalSegmentSnapshots.map { PersistedSegmentSnapshot(id: $0.id, text: $0.text, speaker: $0.speaker,
+                    timestamp: $0.timestamp, sourceRaw: $0.sourceRaw,
+                    languageCodeRaw: $0.languageCodeRaw, languageEvidenceRaw: $0.languageEvidenceRaw) })
             didSave = true
             clearPersistenceIssue(for: .liveTranscript)
             // F6: the first finished meeting on this installation makes the Home card eligible.
@@ -9289,7 +9316,8 @@ final class AppState: ObservableObject {
     private func applySegmentSyncPlan(
         _ plan: SegmentSyncPlan,
         to meeting: Meeting,
-        modelContext: ModelContext
+        modelContext: ModelContext,
+        existingIDs: Set<UUID>
     ) {
         if !plan.deleteIDs.isEmpty {
             let deleteSet = Set(plan.deleteIDs)
@@ -9299,7 +9327,11 @@ final class AppState: ObservableObject {
             meeting.segments.removeAll { deleteSet.contains($0.id) }
         }
 
-        var existingByID = meeting.segments.reduce(into: [UUID: TranscriptSegment]()) { partial, segment in
+        // Reading even each old segment's ID faults its stored attributes after a
+        // commit. Ordinary append checkpoints need no old models; edits/deletions
+        // retain the full lookup and the same authoritative diff semantics.
+        let appendsOnly = plan.deleteIDs.isEmpty && plan.upserts.allSatisfy { !existingIDs.contains($0.id) }
+        var existingByID: [UUID: TranscriptSegment] = appendsOnly ? [:] : meeting.segments.reduce(into: [:]) { partial, segment in
             partial[segment.id] = segment
         }
         var insertedSegments: [TranscriptSegment] = []
@@ -10158,6 +10190,7 @@ final class AppState: ObservableObject {
     
     /// Clears current session state (moves meeting to history)
     private func clearCurrentSession() {
+        checkpointSnapshot = nil
         languageTrouble = LanguageTroubleEvidence()
         languageTroubleSuggested = false
         localLanguageResumeRequired = false

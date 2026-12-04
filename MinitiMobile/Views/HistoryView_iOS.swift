@@ -90,7 +90,9 @@ struct HistoryView_iOS: View {
     var body: some View {
         NavigationStack(path: $detailPath) {
             Group {
-                if filteredMeetings.isEmpty && (watchImports.activeJobs.isEmpty || !searchText.isEmpty) {
+                if !searchText.isEmpty && filteredMeetings.isEmpty && !searchStore.hasSettled(query: searchText) {
+                    ProgressView("Searching")
+                } else if filteredMeetings.isEmpty && (watchImports.activeJobs.isEmpty || !searchText.isEmpty) {
                     emptyState
                 } else {
                     meetingsList

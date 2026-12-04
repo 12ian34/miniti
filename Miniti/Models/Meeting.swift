@@ -1377,6 +1377,7 @@ struct MeetingSearchResult {
 @MainActor
 final class MeetingSearchStore: ObservableObject {
     @Published private(set) var hits: [MeetingSearchResult.Hit] = []
+    @Published private(set) var settledQuery: String?
     private var generation = UUID()
     private var documents: [UUID: (revision: Int, value: MeetingSearchResult.Document)] = [:]
     private(set) var maximumSnapshotBatchMS: Double = 0
@@ -1416,12 +1417,24 @@ final class MeetingSearchStore: ObservableObject {
         return hash.finalize()
     }
 
-    func invalidate() { generation = UUID(); hits = [] }
+    func hasSettled(query: String) -> Bool {
+        settledQuery == query.trimmingCharacters(in: .whitespacesAndNewlines)
+    }
+
+    func invalidate() { generation = UUID(); hits = []; settledQuery = nil }
+
+    func remove(id: UUID) {
+        generation = UUID()
+        hits.removeAll { $0.meeting.id == id }
+        documents.removeValue(forKey: id)
+    }
 
     func search(query: String, meetings: [Meeting], debounce: Bool = true, now: Date = Date(), calendar: Calendar = .current) async {
         let token = UUID(); generation = token
+        settledQuery = nil
+        let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
         let parsed = MeetingSearchQuery.parse(query, now: now, calendar: calendar)
-        guard !parsed.isEmpty else { hits = []; return }
+        guard !parsed.isEmpty else { hits = []; settledQuery = trimmed; return }
         // Capture identities before suspending; deleted models are checked before use.
         let input = meetings.map { ($0.id, $0) }
         if debounce { try? await Task.sleep(for: .milliseconds(180)) }
@@ -1434,6 +1447,7 @@ final class MeetingSearchStore: ObservableObject {
             guard !Task.isCancelled, generation == token else { return }
             let (id, meeting) = pair
             guard meeting.modelContext != nil, !meeting.isDeleted else { continue }
+            if let range = parsed.dateRange, !range.contains(meeting.startTime) { continue }
             let key = Self.revision(for: meeting)
             if documents[id]?.revision != key || (parsed.needsTranscript && documents[id]?.value.hasTranscript != true) {
                 documents[id] = (key, MeetingSearchResult.Document(meeting, includeTranscript: parsed.needsTranscript))
@@ -1452,6 +1466,7 @@ final class MeetingSearchStore: ObservableObject {
         }.value
         guard !Task.isCancelled, generation == token else { return }
         hits = matched
+        settledQuery = trimmed
     }
 
     func results(in meetings: [Meeting]) -> [MeetingSearchResult] {

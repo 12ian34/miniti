@@ -209,7 +209,7 @@ struct MainWindow: View {
 
     private var searchRevision: Int {
         var hash = Hasher(); hash.combine(isSearchActive); hash.combine(debouncedSearchText)
-        if isSearchActive { hash.combine(MeetingSearchStore.revision(for: historicalMeetings)) }
+        if isSearchActive, !debouncedSearchText.isEmpty { hash.combine(MeetingSearchStore.revision(for: historicalMeetings)) }
         return hash.finalize()
     }
 
@@ -620,6 +620,7 @@ struct MainWindow: View {
             searchSnippets: searchSnippets,
             searchMatchCounts: searchMatchCounts,
             searchContexts: searchContexts,
+            searchIsSettled: searchStore.hasSettled(query: searchText),
             onSearchFocusChange: { focused in
                 isMeetingSearchFocused = focused
             },
@@ -1089,6 +1090,7 @@ struct TerminalSidebar: View {
     let searchSnippets: [UUID: String]
     let searchMatchCounts: [UUID: Int]
     var searchContexts: [UUID: String] = [:]
+    var searchIsSettled: Bool = true
     let onSearchFocusChange: (Bool) -> Void
     let onDeleteMeeting: (Meeting) -> Void
     let onTogglePin: (Meeting) -> Void
@@ -1473,7 +1475,11 @@ struct TerminalSidebar: View {
                         .padding(.horizontal, 10)
                     }
 
-                    if isSearchActive && !searchText.isEmpty && displayedMeetings.isEmpty {
+                    if isSearchActive && !searchText.isEmpty && displayedMeetings.isEmpty && !searchIsSettled {
+                        ProgressView("searching")
+                            .frame(maxWidth: .infinity)
+                            .padding(.top, 20)
+                    } else if isSearchActive && !searchText.isEmpty && displayedMeetings.isEmpty {
                         VStack(spacing: 6) {
                             Text("no meetings match")
                                 .font(.system(size: 11, weight: .medium, design: .default))
@@ -4841,7 +4847,7 @@ struct HistoryPageView: View {
                             action: { onOpen(meeting.id) },
                             onTogglePin: { onTogglePin(meeting) },
                             onDelete: {
-                                searchStore.invalidate()
+                                searchStore.remove(id: meeting.id)
                                 onDelete(meeting)
                             }
                         )

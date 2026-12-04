@@ -111,6 +111,37 @@ final class PersistentStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testCheckpointSnapshotInvalidatesForSavedAndUnsavedExternalEdits() async throws {
+        let container = try ModelContainer(for: Meeting.self, TranscriptSegment.self,
+            configurations: ModelConfiguration(url: storeURL))
+        container.mainContext.autosaveEnabled = false
+        let state = AppState(); state.modelContext = container.mainContext
+        let meeting = Meeting(title: "cache invalidation")
+        state.currentMeeting = meeting
+        let line = AppState.LiveSegment(id: UUID(), text: "live source of truth", speaker: 0, timestamp: 1, isFinal: true)
+        state.liveSegments = [line]
+        let initial = await state.saveCurrentMeetingAndWait(); XCTAssertTrue(initial)
+        for saveOutsideQueue in [true, false] {
+            meeting.segments[0].text = "external edit"
+            if saveOutsideQueue { try container.mainContext.save() }
+            state.liveSegments = [line, .init(id: UUID(), text: "new tail", speaker: 1, timestamp: 2, isFinal: true)]
+            let saved = await state.saveCurrentMeetingAndWait(); XCTAssertTrue(saved)
+            XCTAssertEqual(meeting.segments.first { $0.id == line.id }?.text, line.text)
+        }
+        // A same-count relationship replacement dirties the Meeting, not the old
+        // segments. It must not reuse a baseline that still contains the old IDs.
+        meeting.segments = meeting.segments.map {
+            TranscriptSegment(text: "replacement", speaker: $0.speaker, timestamp: $0.timestamp, isFinal: true)
+        }
+        let restored = await state.saveCurrentMeetingAndWait(); XCTAssertTrue(restored)
+        XCTAssertEqual(Set(meeting.segments.map(\.id)), Set(state.liveSegments.map(\.id)))
+        XCTAssertEqual(meeting.segments.first { $0.id == line.id }?.text, line.text)
+        let reopened = try ModelContainer(for: Meeting.self, TranscriptSegment.self,
+            configurations: ModelConfiguration(url: storeURL))
+        XCTAssertTrue(try reopened.mainContext.fetch(FetchDescriptor<Meeting>()).first?.segments.contains { $0.text == line.text } == true)
+    }
+
+    @MainActor
     func testCheckpointFailureHandoffAndDeletionReopenActualDisk() async throws {
         let container = try ModelContainer(for: Meeting.self, TranscriptSegment.self,
             configurations: ModelConfiguration(url: storeURL))
