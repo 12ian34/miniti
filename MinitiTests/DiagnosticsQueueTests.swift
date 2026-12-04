@@ -375,6 +375,7 @@ final class RecordingRecoveryTests: XCTestCase {
     }
 
     func testRecoveryContractHasIdenticalBoundsInHelpAndProducer() throws {
+        XCTAssertEqual(DiagnosticTimeline.sanitize(["recovery_reason": "language_change"]), ["recovery_reason": "language_change"])
         let fixture = try XCTUnwrap(JSONSerialization.jsonObject(with: Data(ContractFixtures.recovery.utf8)) as? [String: Any])
         for (key, values) in try XCTUnwrap(fixture["enum_fields"] as? [String: [String]]) {
             for value in values { XCTAssertEqual(DiagnosticTimeline.sanitize([key: value])[key], value) }

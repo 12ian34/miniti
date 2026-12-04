@@ -1,4 +1,5 @@
 import XCTest
+import AVFoundation
 #if IOS_TEST_TARGET
 @testable import MinitiMobile
 #else
@@ -6,6 +7,33 @@ import XCTest
 #endif
 
 final class DeepgramParsingTests: XCTestCase {
+
+    func testMicrophoneConversionRetainsFractionalFramesWithoutReplayingInput() throws {
+        let outputFormat = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true))
+        for rate in [48000.0, 44100.0, 24000.0] {
+            let inputFormat = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false))
+            let converter = MicrophonePCMConverter(outputFormat: outputFormat)
+            var total = 0
+            var previousEnd: Double?
+            for index in 0..<120 {
+                let input = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: 4096))
+                input.frameLength = 4096
+                for frame in 0..<4096 { input.floatChannelData![0][frame] = index % 2 == 0 ? 0.25 : -0.25 }
+                let result = try XCTUnwrap(converter.convert(input, captureStart: 100 + Double(index * 4096) / rate))
+                if let previousEnd { XCTAssertEqual(result.captureStart, previousEnd, accuracy: 0.00000001) }
+                previousEnd = result.captureStart + Double(result.buffer.frameLength) / 16000
+                total += Int(result.buffer.frameLength)
+                // Each alternating input occurs once; filter-edge interpolation is excluded.
+                let middle = result.buffer.int16ChannelData![0][Int(result.buffer.frameLength) / 2]
+                XCTAssertEqual(middle > 0, index % 2 == 0)
+            }
+            XCTAssertEqual(Double(total), 120 * 4096 * 16000 / rate, accuracy: 2)
+            let afterGap = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: inputFormat, frameCapacity: 4096))
+            afterGap.frameLength = 4096
+            for frame in 0..<4096 { afterGap.floatChannelData![0][frame] = 0 }
+            XCTAssertEqual(try XCTUnwrap(converter.convert(afterGap, captureStart: 200)).captureStart, 200)
+        }
+    }
 
     // MARK: - Authorization scheme
 
@@ -1259,6 +1287,18 @@ final class BoundedPCMSenderTests: XCTestCase {
         let result = DeepgramService.processTranscriptJSONForTesting(#"{"type":"Metadata","request_id":"synthetic"}"#,
                                                                      segmentationState: .init())
         guard case .terminalMetadata = result else { return XCTFail("terminal metadata must reach the drain owner") }
+    }
+
+    @MainActor
+    func testStopDoesNotWaitForMetadataFromAnUnopenedSocket() async {
+        let service = DeepgramService()
+        service.socketStarter = { _ in }
+        service.connect(language: "en")
+        let start = ContinuousClock.now
+        await service.gracefulDisconnect()
+        XCTAssertLessThan(start.duration(to: .now), .milliseconds(500))
+        XCTAssertEqual(service.connectionState, .disconnected)
+        XCTAssertFalse(service.lastFinalizationComplete)
     }
 
     @MainActor

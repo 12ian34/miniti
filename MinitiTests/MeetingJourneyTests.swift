@@ -1384,7 +1384,7 @@ extension MeetingJourneyTests {
         XCTAssertEqual(names.filter { $0 == "deepgram_reconnect_scheduled" }.count, 1)
         XCTAssertFalse(names.contains("deepgram_unexpected_disconnect"))
         XCTAssertEqual(restart?["recovery_reason"], "manual")
-        XCTAssertEqual(restart?["recovery_generation"], "1")
+        XCTAssertEqual(restart?["recovery_generation"], "0", "preflight has not replaced the healthy old connection")
         XCTAssertFalse(names.contains("recording_transcription_resumed"))
         state.stopRecording()
         try await TestSupport.waitUntil { !state.isFinalizingMeeting }
@@ -1804,6 +1804,87 @@ extension MeetingJourneyTests {
         state.stopRecording()
         try await TestSupport.waitUntil { !state.isFinalizingMeeting }
         XCTAssertEqual(try persistedMeetings().first?.language, "ru")
+    }
+
+    func testConnectedLanguageChangeWaitsForCaptureInsteadOfRetrying() async throws {
+        let state = makeState()
+        state.appModeRaw = AppMode.byok.rawValue
+        state.deepgramApiKey = "synthetic"
+        state.meetingLanguage = "en"
+        state.currentMeeting = Meeting(title: "quiet handoff")
+        state.isRecording = true
+        let service = try XCTUnwrap(state.deepgramService)
+        service.connectionState = .connected
+        service.finalDrainOperation = { service.receiveSocketJSONForTesting(#"{"type":"Metadata"}"#) }
+        var sockets: [URLSessionWebSocketTask] = []
+        service.socketStarter = { sockets.append($0) }
+        service.socketSend = { _, _, completion in completion(nil) }
+        state.requestTranscriptionLanguage("ru")
+        try await TestSupport.waitUntil { sockets.count == 1 }
+        service.handleInitialCompletion(task: sockets[0], status: 401, error: nil)
+        state.handleDeepgramConnectionState(.error)
+        XCTAssertNotNil(state.recordingErrorMessage)
+        try await TestSupport.waitUntil { sockets.count == 2 }
+        service.urlSession(.shared, webSocketTask: sockets[1], didOpenWithProtocol: nil)
+        try await TestSupport.waitUntil { service.connectionState == .connected }
+        try await Task.sleep(for: .milliseconds(1200))
+        XCTAssertEqual(sockets.count, 2)
+        XCTAssertNil(state.recordingErrorMessage, "connection success clears initial failure copy before audio resumes")
+        XCTAssertEqual(state.pendingTranscriptionLanguage, "ru")
+        service.sendCapturedAudio(.init(data: Data(count: 640), captureTime: 102, meetingTime: 42))
+        try await TestSupport.waitUntil { state.pendingTranscriptionLanguage == nil }
+        XCTAssertEqual(state.meetingLanguage, "en")
+        XCTAssertEqual(sockets.count, 2)
+        state.stopRecording()
+        try await TestSupport.waitUntil { !state.isFinalizingMeeting }
+    }
+
+    func testFailedLanguageAndRestorationExhaustOnceWithoutDisconnectLoop() async throws {
+        let state = makeState()
+        state.appModeRaw = AppMode.byok.rawValue
+        state.deepgramApiKey = "synthetic"
+        state.meetingLanguage = "en"
+        state.currentMeeting = Meeting(title: "failed handoff")
+        state.isRecording = true
+        state.beginRecordingDiagnostics()
+        let service = try XCTUnwrap(state.deepgramService)
+        service.connectionState = .connected
+        service.finalDrainOperation = { service.receiveSocketJSONForTesting(#"{"type":"Metadata"}"#) }
+        var connections = 0
+        var names: [String] = []
+        state.diagnosticEventObserver = { name, _ in names.append(name) }
+        service.socketStarter = { _ in connections += 1; service.connectionState = .error }
+        state.requestTranscriptionLanguage("ru")
+        try await TestSupport.waitUntil { names.contains("deepgram_reconnect_exhausted") && state.pendingTranscriptionLanguage == nil }
+        // Explicitly deliver the queued terminal notification after the task's defer cleared it.
+        state.handleDeepgramConnectionState(.disconnected)
+        await Task.yield()
+        XCTAssertEqual(connections, 2)
+        XCTAssertEqual(names.filter { $0 == "deepgram_reconnect_scheduled" }.count, 1)
+        XCTAssertEqual(names.filter { $0 == "deepgram_reconnect_exhausted" }.count, 1)
+        XCTAssertFalse(names.contains("deepgram_unexpected_disconnect"))
+        XCTAssertEqual(state.meetingLanguage, "en")
+        state.stopRecording()
+        try await TestSupport.waitUntil { !state.isFinalizingMeeting }
+    }
+
+    func testCredentialExhaustionBeforeCutKeepsHealthyOldConnection() async throws {
+        let state = makeState() // Managed session endpoint is unavailable.
+        state.currentMeeting = Meeting(title: "credential outage")
+        state.isRecording = true
+        state.beginRecordingDiagnostics()
+        let service = try XCTUnwrap(state.deepgramService)
+        service.connectionState = .connected
+        let generation = service.diagnosticConnectionGeneration
+        var names: [String] = []
+        state.diagnosticEventObserver = { name, _ in names.append(name) }
+        state.scheduleDeepgramReconnect(reason: "speaker restoration")
+        try await TestSupport.waitUntil(timeout: 12) { names.contains("deepgram_reconnect_exhausted") }
+        XCTAssertEqual(service.connectionState, .connected)
+        XCTAssertEqual(service.diagnosticConnectionGeneration, generation)
+        XCTAssertFalse(names.contains("deepgram_unexpected_disconnect"))
+        state.stopRecording()
+        try await TestSupport.waitUntil { !state.isFinalizingMeeting }
     }
 
     func testStopDuringLanguageHandshakeCannotApplyOrRestartLateConnection() async throws {

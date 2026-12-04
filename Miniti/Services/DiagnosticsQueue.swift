@@ -210,7 +210,7 @@ struct RecordingRecoveryEvidence {
 /// Additive recovery vocabulary, shared with recovery-v1.json. Existing fixture
 /// bytes and legacy pcm_sent (send/ingest attempted) semantics remain unchanged.
 enum RecoveryReportingContract {
-    static let reasons: Set<String> = ["connection_error", "unexpected_close", "transcript_stall", "retry_exhausted", "manual", "capture_gap", "unknown"]
+    static let reasons: Set<String> = ["connection_error", "unexpected_close", "transcript_stall", "retry_exhausted", "manual", "capture_gap", "language_change", "unknown"]
     static let counters: Set<String> = ["connection_generation", "recovery_generation", "send_attempts", "send_completions", "local_ingest_attempts", "dropped_packets", "audio_gap_seconds"]
     static func valid(_ key: String, _ value: String) -> Bool {
         if key == "recovery_reason" { return reasons.contains(value) }

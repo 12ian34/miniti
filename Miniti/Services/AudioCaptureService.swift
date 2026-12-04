@@ -3,12 +3,51 @@ import Foundation
 import AudioToolbox
 import Accelerate
 
+/// Keeps the fractional source position across IOProc callbacks. Output timestamps
+/// follow the sample actually selected, rather than the beginning of each input buffer.
+/// The IOProc owns this state; a source gap or format change starts a fresh epoch.
+nonisolated struct ContinuousPCMResampler {
+    private var position = 0.0
+    private var previous: Float = 0
+    private var expectedStart: TimeInterval?
+    private var rate = 0.0
+
+    mutating func process(_ input: UnsafeBufferPointer<Float>, rate inputRate: Double,
+                          captureStart: TimeInterval, scale: Float,
+                          output: UnsafeMutableBufferPointer<Float>) -> (count: Int, captureStart: TimeInterval) {
+        guard !input.isEmpty, inputRate > 0, captureStart.isFinite else { return (0, captureStart) }
+        if rate != inputRate || expectedStart.map({ abs($0 - captureStart) > max(2 / inputRate, 1 / 16000.0) }) == true {
+            position = 0
+        }
+        rate = inputRate
+        expectedStart = captureStart + Double(input.count) / inputRate
+        let firstTime = captureStart + position / inputRate
+        let step = inputRate / 16000
+        var count = 0
+        // Retain a fractional tail for interpolation with the next callback's first sample.
+        while position <= Double(input.count - 1), count < output.count {
+            let base = Int(floor(position))
+            let left = base < 0 ? previous : input[base]
+            let right = input[min(base + 1, input.count - 1)]
+            output[count] = (left + (right - left) * Float(position - Double(base))) * scale
+            position += step
+            count += 1
+        }
+        position -= Double(input.count)
+        previous = input[input.count - 1]
+        return (count, firstTime)
+    }
+}
+
 /// A bounded, timestamped stereo mixer. Its owner serializes enqueue/drain; neither
 /// source's callback count sets the output clock. Channel 0 is mic, channel 1 system.
 nonisolated struct CaptureSampleGrid: Sendable {
     static let rate = 16_000
     static let blockFrames = 320
-    static let capacity = 8_000
+    static let waitFrames = 8_000
+    // The wait window plus two mixer blocks: insertion can straddle the oldest
+    // block while the other source is missing. Inputs are inserted a block at a time.
+    static let capacity = waitFrames + 2 * blockFrames
     struct Counters: Sendable {
         var micUnderflow = 0
         var systemUnderflow = 0
@@ -67,7 +106,7 @@ nonisolated struct CaptureSampleGrid: Sendable {
             // After a suspended scheduler, older samples no longer fit in the source rings.
             // Count the gap and resume at retained capture time instead of replaying minutes
             // of silence in a burst. The transport starts/pads its epoch from this timestamp.
-            let retainedStart = max(emitted, ((end - Self.capacity) / Self.blockFrames) * Self.blockFrames)
+            let retainedStart = max(emitted, ((end - Self.waitFrames) / Self.blockFrames) * Self.blockFrames)
             counters.schedulerGap += retainedStart - emitted
             emitted = retainedStart
         }
@@ -222,9 +261,14 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
         gridCallback = callback
         // Expire old blocks before insertion so the bounded source rings never overwrite
         // a block whose missing-source wait has already elapsed.
-        drainGridLocked(at: captureStart)
-        sampleGrid.enqueue(samples, microphone: microphone, captureStart: captureStart)
-        drainGridLocked(at: captureStart + Double(samples.count) / 16000)
+        for offset in stride(from: 0, to: samples.count, by: CaptureSampleGrid.blockFrames) {
+            let count = min(CaptureSampleGrid.blockFrames, samples.count - offset)
+            let start = captureStart + Double(offset) / 16000
+            drainGridLocked(at: start)
+            sampleGrid.enqueue(UnsafeBufferPointer(start: samples.baseAddress! + offset, count: count),
+                               microphone: microphone, captureStart: start)
+            drainGridLocked(at: start + Double(count) / 16000)
+        }
         guard runsGridTimer, gridTimer == nil else { return }
         let timer = DispatchSource.makeTimerSource(queue: gridQueue)
         timer.schedule(deadline: .now() + .milliseconds(20), repeating: .milliseconds(20))
@@ -1272,27 +1316,10 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
         let targetRate = targetSampleRate
         // Pass nil tap format to follow the node's current hardware format and avoid
         // install-time format mismatches during route changes (e.g., AirPods connect).
-        var activeConverter: AVAudioConverter?
-        var activeInputSampleRate: Double = 0
-        var activeInputChannels: AVAudioChannelCount = 0
+        let converter = MicrophonePCMConverter(outputFormat: outputFormat)
         inputNode.installTap(onBus: 0, bufferSize: 4096, format: nil) { [weak self] buffer, time in
             guard let self else { return }
             gate.perform {
-                let inFormat = buffer.format
-                if activeConverter == nil ||
-                    abs(activeInputSampleRate - inFormat.sampleRate) > 0.001 ||
-                    activeInputChannels != inFormat.channelCount {
-                    guard let newConverter = AVAudioConverter(from: inFormat, to: outputFormat) else {
-                        DebugLogger.shared.log(.audio, "FAILED to create mic converter in callback: \(inFormat.sampleRate)Hz, \(inFormat.channelCount)ch → \(targetRate)Hz")
-                        return
-                    }
-                    activeConverter = newConverter
-                    activeInputSampleRate = inFormat.sampleRate
-                    activeInputChannels = inFormat.channelCount
-                    DebugLogger.shared.log(.audio, "Mic converter ready: \(inFormat.sampleRate)Hz, \(inFormat.channelCount)ch → \(targetRate)Hz")
-                }
-            
-                guard let converter = activeConverter else { return }
                 self.processAudioBuffer(buffer, converter: converter, outputFormat: outputFormat, targetRate: targetRate, captureTime: time, callback: onBuffer, gate: gate)
             }
         }
@@ -2135,6 +2162,7 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
     
     nonisolated(unsafe) private var lastSystemLevelUpdate: CFAbsoluteTime = 0
     nonisolated(unsafe) private var sysCallbackCount: Int = 0
+    nonisolated(unsafe) private var systemResampler = ContinuousPCMResampler()
     private let systemDSPScratchCapacity = 65_536
     nonisolated(unsafe) private let systemMonoScratch: UnsafeMutablePointer<Float> = {
         let pointer = UnsafeMutablePointer<Float>.allocate(capacity: 65_536)
@@ -2187,27 +2215,21 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
         }
         guard framesPerChannel > 0 else { return }
         
-        let sampleRateRatio = inputFormat.sampleRate / targetRate
-        let roundedRatio = round(sampleRateRatio)
-        let canUseDecimation = abs(sampleRateRatio - roundedRatio) < 0.001
-        let decimation = max(1, Int(roundedRatio))
-        let outputFrames = canUseDecimation
-            ? (framesPerChannel / decimation)
-            : Int(Double(framesPerChannel) * targetRate / inputFormat.sampleRate)
-        guard outputFrames > 0 else { return }
+        let maximumOutputFrames = Int(ceil(Double(framesPerChannel + 1) * targetRate / inputFormat.sampleRate))
         guard framesPerChannel <= systemDSPScratchCapacity,
-              outputFrames <= systemDSPScratchCapacity else {
-            DebugLogger.shared.log(
-                .audio,
-                "System callback exceeded DSP scratch capacity: input=\(framesPerChannel), output=\(outputFrames)"
-            )
+              maximumOutputFrames <= systemDSPScratchCapacity else {
+            DebugLogger.shared.log(.audio, "System callback exceeded DSP scratch capacity: input=\(framesPerChannel)")
             return
         }
-        
+        let inputCaptureStart = captureTime.mFlags.contains(.hostTimeValid)
+            ? AVAudioTime.seconds(forHostTime: captureTime.mHostTime)
+            : ProcessInfo.processInfo.systemUptime - Double(framesPerChannel) / inputFormat.sampleRate
+        if sysCallbackCount == 0 { systemResampler = ContinuousPCMResampler() }
+
         // One-time format diagnostic
         if sysCallbackCount == 0 {
             let formatLabel = isFloatFormat ? "float\(bitsPerChannel)" : "int\(bitsPerChannel)"
-            let resampleMode = canUseDecimation ? "decimate(x\(decimation))" : "linear(\(String(format: "%.3f", sampleRateRatio))x)"
+            let resampleMode = "continuous(\(inputFormat.sampleRate / targetRate)x)"
             let diag = "System callback format: \(inputFormat.sampleRate)Hz, \(channels)ch, \(formatLabel), interleaved=\(isInterleaved), frames=\(framesPerChannel), mode=\(resampleMode), buffers=\(bufferList.count), bytes=\(byteCount)"
             DebugLogger.shared.log(.audio, diag)
         }
@@ -2285,27 +2307,14 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
             runningSysRMS = runningSysRMS * (1 - rmsAlpha) + normalizedInputRMS * rmsAlpha
         }
         
-        // Step 2: Resample to 16kHz and scale to Int16 range.
-        // Integer ratios use cheap decimation (e.g. 48k→16k). Non-integer
-        // ratios (e.g. 24k→16k on Bluetooth HFP) use linear interpolation.
+        // Step 2: Preserve resampling phase and the time of the first output sample.
         let scaled = systemScaledScratch
-        let amplitudeScale: Float = isFloatFormat ? 32767.0 : 1.0
-        if canUseDecimation {
-            var scale = amplitudeScale
-            vDSP_vsmul(mono, vDSP_Stride(decimation), &scale, scaled, 1, vDSP_Length(outputFrames))
-        } else {
-            let sourceStep = Float(inputFormat.sampleRate / targetRate)
-            var sourcePos: Float = 0
-            for i in 0..<outputFrames {
-                let base = Int(sourcePos)
-                let next = min(base + 1, framesPerChannel - 1)
-                let frac = sourcePos - Float(base)
-                let value = mono[base] + (mono[next] - mono[base]) * frac
-                scaled[i] = value * amplitudeScale
-                sourcePos += sourceStep
-            }
-        }
-        
+        let resampled = systemResampler.process(UnsafeBufferPointer(start: mono, count: framesPerChannel),
+            rate: inputFormat.sampleRate, captureStart: inputCaptureStart, scale: isFloatFormat ? 32767 : 1,
+            output: UnsafeMutableBufferPointer(start: scaled, count: systemDSPScratchCapacity))
+        let outputFrames = resampled.count
+        guard outputFrames > 0 else { return }
+
         // Step 3: Clamp to Int16 range
         var lo: Float = -32768
         var hi: Float = 32767
@@ -2442,7 +2451,7 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
         // Ending-grace suspension: drop system audio instead of buffering or sending it.
         guard !isSendSuspended else { return }
 
-        deliverSystemPCM(data, multichannel: mixWithMic, at: CFAbsoluteTimeGetCurrent(), captureStart: captureTime.mFlags.contains(.hostTimeValid) ? AVAudioTime.seconds(forHostTime: captureTime.mHostTime) : ProcessInfo.processInfo.systemUptime - Double(data.count / 2) / 16000, callback: directCallback)
+        deliverSystemPCM(data, multichannel: mixWithMic, at: CFAbsoluteTimeGetCurrent(), captureStart: resampled.captureStart, callback: directCallback)
     }
 
     /// The system callback drives stereo while the mic is missing. Never send mono into
@@ -2474,17 +2483,11 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
     // MARK: - Audio Processing (vDSP accelerated)
     nonisolated(unsafe) private var lastMicLevelUpdate: CFAbsoluteTime = 0
 
-    nonisolated private func processAudioBuffer(_ buffer: AVAudioPCMBuffer, converter: AVAudioConverter, outputFormat: AVAudioFormat, targetRate: Double, captureTime: AVAudioTime, callback: (@Sendable (Data) -> Void)?, gate: AudioCaptureDeliveryGate) {
-        let frameCount = AVAudioFrameCount(targetRate * Double(buffer.frameLength) / buffer.format.sampleRate)
-        
-        guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: frameCount) else { return }
-        
-        var error: NSError?
-        let status = converter.convert(to: outputBuffer, error: &error) { inNumPackets, outStatus in
-            outStatus.pointee = .haveData
-            return buffer
-        }
-        guard status != .error, error == nil else { return }
+    nonisolated private func processAudioBuffer(_ buffer: AVAudioPCMBuffer, converter: MicrophonePCMConverter, outputFormat: AVAudioFormat, targetRate: Double, captureTime: AVAudioTime, callback: (@Sendable (Data) -> Void)?, gate: AudioCaptureDeliveryGate) {
+        let inputStart = captureTime.isHostTimeValid ? AVAudioTime.seconds(forHostTime: captureTime.hostTime)
+            : ProcessInfo.processInfo.systemUptime - Double(buffer.frameLength) / buffer.format.sampleRate
+        guard let converted = converter.convert(buffer, captureStart: inputStart) else { return }
+        let outputBuffer = converted.buffer
         guard let channelData = outputBuffer.int16ChannelData else { return }
         
         let micSamples = Int(outputBuffer.frameLength)
@@ -2515,7 +2518,7 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
             )
         }
         
-        deliverMicrophonePCM(micPtr, count: micSamples, multichannel: expectsMicAudio && expectsSystemAudio, at: now, captureStart: captureTime.isHostTimeValid ? AVAudioTime.seconds(forHostTime: captureTime.hostTime) : ProcessInfo.processInfo.systemUptime - Double(micSamples) / 16000, callback: callback)
+        deliverMicrophonePCM(micPtr, count: micSamples, multichannel: expectsMicAudio && expectsSystemAudio, at: now, captureStart: converted.captureStart, callback: callback)
     }
 
     nonisolated func deliverMicrophonePCM(_ micPtr: UnsafePointer<Int16>, count micSamples: Int, multichannel wantsMultichannel: Bool, at now: CFAbsoluteTime, captureStart: TimeInterval? = nil, callback: (@Sendable (Data) -> Void)?) {

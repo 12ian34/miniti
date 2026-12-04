@@ -1297,6 +1297,12 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
         let localFinish = localFinishOperation
         let isLocal = session != nil || localFinish != nil
         guard isLocal || socket != nil || operation != nil else { return }
+        // A socket that never opened cannot acknowledge CloseStream or own submitted audio.
+        if !isLocal, operation == nil, !isConnected {
+            lastFinalizationComplete = false
+            disconnect()
+            return
+        }
         activeDrains += 1
         defer { activeDrains -= 1 }
         let finishDeadline = ContinuousClock.now.advanced(by: localFinishTimeout)

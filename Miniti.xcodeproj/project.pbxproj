@@ -47,6 +47,7 @@
 		A10000010000000000000009 /* AppState.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000009 /* AppState.swift */; };
 		A10000010000000000000010 /* AudioCaptureService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000010 /* AudioCaptureService.swift */; };
 		A10000010000000000000011 /* DeepgramService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000011 /* DeepgramService.swift */; };
+		E31200010000000000000001 /* MicrophonePCMConverter.swift in Sources */ = {isa = PBXBuildFile; fileRef = E31200020000000000000001 /* MicrophonePCMConverter.swift */; };
 		A10000010000000000000012 /* InsightsService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000012 /* InsightsService.swift */; };
 		A10000010000000000000013 /* Assets.xcassets in Resources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000013 /* Assets.xcassets */; };
 		A10000010000000000000014 /* KeyboardShortcutsService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000016 /* KeyboardShortcutsService.swift */; };
@@ -102,6 +103,7 @@
 		C10000010000000000000002 /* AppState.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000009 /* AppState.swift */; };
 		C10000010000000000000003 /* ColorPalette.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000023 /* ColorPalette.swift */; };
 		C10000010000000000000004 /* DeepgramService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000011 /* DeepgramService.swift */; };
+		E31200010000000000000002 /* MicrophonePCMConverter.swift in Sources */ = {isa = PBXBuildFile; fileRef = E31200020000000000000001 /* MicrophonePCMConverter.swift */; };
 		C10000010000000000000005 /* InsightsService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000012 /* InsightsService.swift */; };
 		C10000010000000000000006 /* DeviceIdentifier.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000018 /* DeviceIdentifier.swift */; };
 		C10000010000000000000007 /* MinitiAPIService.swift in Sources */ = {isa = PBXBuildFile; fileRef = A20000010000000000000019 /* MinitiAPIService.swift */; };
@@ -344,6 +346,7 @@
 		A20000010000000000000009 /* AppState.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AppState.swift; sourceTree = "<group>"; };
 		A20000010000000000000010 /* AudioCaptureService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AudioCaptureService.swift; sourceTree = "<group>"; };
 		A20000010000000000000011 /* DeepgramService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DeepgramService.swift; sourceTree = "<group>"; };
+		E31200020000000000000001 /* MicrophonePCMConverter.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MicrophonePCMConverter.swift; sourceTree = "<group>"; };
 		A20000010000000000000012 /* InsightsService.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = InsightsService.swift; sourceTree = "<group>"; };
 		A20000010000000000000013 /* Assets.xcassets */ = {isa = PBXFileReference; lastKnownFileType = folder.assetcatalog; path = Assets.xcassets; sourceTree = "<group>"; };
 		A20000010000000000000014 /* Miniti.entitlements */ = {isa = PBXFileReference; lastKnownFileType = text.plist.entitlements; path = Miniti.entitlements; sourceTree = "<group>"; };
@@ -652,6 +655,7 @@
 				A20000010000000000000010 /* AudioCaptureService.swift */,
 				AB0000010000000000000001 /* DebugLogger.swift */,
 				A20000010000000000000011 /* DeepgramService.swift */,
+				E31200020000000000000001 /* MicrophonePCMConverter.swift */,
 				A20000010000000000000012 /* InsightsService.swift */,
 				A20000010000000000000016 /* KeyboardShortcutsService.swift */,
 				A20000010000000000000018 /* DeviceIdentifier.swift */,
@@ -1219,6 +1223,7 @@
 				A10000010000000000000009 /* AppState.swift in Sources */,
 				A10000010000000000000010 /* AudioCaptureService.swift in Sources */,
 				A10000010000000000000011 /* DeepgramService.swift in Sources */,
+				E31200010000000000000001 /* MicrophonePCMConverter.swift in Sources */,
 				A10000010000000000000012 /* InsightsService.swift in Sources */,
 				A10000010000000000000014 /* KeyboardShortcutsService.swift in Sources */,
 				A10000010000000000000015 /* Secrets.swift in Sources */,
@@ -1293,6 +1298,7 @@
 				C10000010000000000000002 /* AppState.swift in Sources */,
 				C10000010000000000000003 /* ColorPalette.swift in Sources */,
 				C10000010000000000000004 /* DeepgramService.swift in Sources */,
+				E31200010000000000000002 /* MicrophonePCMConverter.swift in Sources */,
 				C10000010000000000000005 /* InsightsService.swift in Sources */,
 				C10000010000000000000006 /* DeviceIdentifier.swift in Sources */,
 				C10000010000000000000007 /* MinitiAPIService.swift in Sources */,

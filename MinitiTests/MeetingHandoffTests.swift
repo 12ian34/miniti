@@ -449,6 +449,103 @@ final class CaptureFailureTests: XCTestCase {
         service.stopCapture()
     }
 
+    func testContinuousResamplingPreservesHALCallbackSamplesAndTimestamps() {
+        for (rate, frames) in [(48000.0, 512), (44100.0, 512), (24000.0, 256)] {
+            for liveMic in [false, true] {
+                let service = AudioCaptureService(microphoneStart: {}, systemAudioStart: {})
+                let packets = Packets()
+                var resampler = ContinuousPCMResampler()
+                let input = [Float](repeating: 1234, count: frames)
+                var output = [Float](repeating: 0, count: 1024)
+                var previousEnd: Double?
+                var total = 0
+                var timer = 100.028
+                var micStart = 100.0
+                let callbacks = Int(30 * rate / Double(frames))
+                for callback in 0..<callbacks {
+                    let start = 100 + Double(callback * frames) / rate
+                    let arrival = start + Double(frames) / rate + 0.002
+                    while timer < arrival {
+                        if liveMic, micStart + 0.105 <= timer {
+                            mic(service, Array(repeating: 7, count: 1600), at: micStart, into: packets)
+                            micStart += 0.1
+                        }
+                        service.flushCaptureGridForTesting(at: timer)
+                        timer += 0.02
+                    }
+                    let result = input.withUnsafeBufferPointer { input in
+                        output.withUnsafeMutableBufferPointer { output in
+                            resampler.process(input, rate: rate, captureStart: start, scale: 1, output: output)
+                        }
+                    }
+                    if let previousEnd { XCTAssertEqual(result.captureStart, previousEnd, accuracy: 0.00000001) }
+                    previousEnd = result.captureStart + Double(result.count) / 16000
+                    total += result.count
+                    service.deliverSystemPCM(pcm(output.prefix(result.count).map { Int16($0) }), multichannel: true,
+                        at: arrival, captureStart: result.captureStart, callback: { packets.append($0) })
+                }
+                XCTAssertEqual(Double(total), Double(callbacks * frames) * 16000 / rate, accuracy: 1)
+                XCTAssertEqual(service.captureGridCountersForTesting.overflow, 0)
+                XCTAssertEqual(service.captureGridCountersForTesting.systemUnderflow, 0)
+                service.stopCapture()
+                let remote = packets.all.flatMap { packet in stride(from: 1, to: packet.count, by: 2).map { packet[$0] } }
+                XCTAssertEqual(remote.count, total)
+                XCTAssertTrue(remote.allSatisfy { $0 == 1234 })
+            }
+        }
+    }
+
+    func testContinuousResamplerKeepsInterpolationTailAndRecognizesCaptureGap() {
+        var resampler = ContinuousPCMResampler()
+        var output = [Float](repeating: 0, count: 256)
+        var values: [Float] = []
+        for block in 0..<10 {
+            let input = (0..<512).map { Float(block * 512 + $0) }
+            let result = input.withUnsafeBufferPointer { input in
+                output.withUnsafeMutableBufferPointer { output in
+                    resampler.process(input, rate: 44100, captureStart: 100 + Double(block * 512) / 44100,
+                                      scale: 1, output: output)
+                }
+            }
+            values.append(contentsOf: output.prefix(result.count))
+        }
+        for (index, value) in values.enumerated() {
+            XCTAssertEqual(value, Float(Double(index) * 44100 / 16000), accuracy: 0.001)
+        }
+        let input: [Float] = [42, 43, 44]
+        let result = input.withUnsafeBufferPointer { input in
+            output.withUnsafeMutableBufferPointer { output in
+                resampler.process(input, rate: 44100, captureStart: 200, scale: 1, output: output)
+            }
+        }
+        XCTAssertEqual(result.captureStart, 200)
+        XCTAssertEqual(output[0], 42)
+    }
+
+    func testUnalignedSystemCallbacksSurviveMissingMicAcrossTimerPhases() {
+        for phase in [0.0, 0.008, 0.016] {
+            let service = AudioCaptureService(microphoneStart: {}, systemAudioStart: {})
+            let packets = Packets()
+            var timer = 100.02 + phase
+            for callback in 0..<2_824 {
+                let start = 100 + Double(callback * 170) / 16000
+                let arrival = start + 170.0 / 16000 + 0.002
+                while timer < arrival {
+                    service.flushCaptureGridForTesting(at: timer)
+                    timer += 0.02
+                }
+                service.deliverSystemPCM(pcm(Array(repeating: 1234, count: 170)), multichannel: true,
+                    at: arrival, captureStart: start, callback: { packets.append($0) })
+            }
+            XCTAssertEqual(service.captureGridCountersForTesting.overflow, 0, "timer phase \(phase)")
+            XCTAssertEqual(service.captureGridCountersForTesting.systemUnderflow, 0, "timer phase \(phase)")
+            service.stopCapture()
+            let remote = packets.all.flatMap { packet in stride(from: 1, to: packet.count, by: 2).map { packet[$0] } }
+            XCTAssertEqual(remote.count, 2_824 * 170)
+            XCTAssertTrue(remote.allSatisfy { $0 == 1234 })
+        }
+    }
+
     func testSuspendedCaptureSchedulerDoesNotReplayAMinuteOfSilence() {
         let capture = AudioCaptureService(microphoneStart: {}, systemAudioStart: {})
         let packets = Packets()

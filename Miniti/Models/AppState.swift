@@ -2208,6 +2208,7 @@ final class AppState: ObservableObject {
     private var stopOwnsDrainOfConnection: UInt64?
     private var deepgramReconnectGeneration = 0
     private var lastDeepgramReconnectScheduledAt: CFAbsoluteTime = 0
+    private var exhaustedReconnectConnection: UInt64?
     private var pendingMicSegments: [PendingMicSegment] = []
     private var recentSystemSegments: [BufferedSystemSegment] = []
     private var pendingMicFlushTask: Task<Void, Never>?
@@ -2929,14 +2930,9 @@ final class AppState: ObservableObject {
         
         switch state {
         case .connected:
-            if transcriptionHandoffActive { return } // The transition commits its anchor before releasing queued audio.
-            // A connected notification queued before a starvation/manual retry
-            // still describes the socket being replaced, not its replacement.
-            if deepgramReconnectTask != nil,
-               deepgramService?.isDraining == true
-                || !recordingRecoveryEvidence.accepts(connection: deepgramService?.diagnosticConnectionGeneration ?? 0) {
-                return
-            }
+            // The retry owner handles replacement success. A queued connected event
+            // can still describe the healthy old socket during credential/model preparation.
+            guard deepgramReconnectTask == nil else { return }
             if let service = deepgramService, service.usesProviderDiarization {
                 speakerRestoration.connected(service.diagnosticConnectionGeneration, now: ProcessInfo.processInfo.systemUptime)
                 if speakerRestoration.phase != .pending { speakerRestorationDeadlineTask?.cancel() }
@@ -2948,6 +2944,7 @@ final class AppState: ObservableObject {
             deepgramReconnectTask = nil
             deepgramReconnectGeneration += 1
             lastDeepgramReconnectScheduledAt = 0
+            exhaustedReconnectConnection = nil
             if DeepgramInitialFailure.allMessages.contains(recordingErrorMessage ?? "") { recordingErrorMessage = nil }
             enqueueDiagnosticEvent("deepgram_connected", category: .deepgram)
             updateAudioRecoveryState()
@@ -2965,7 +2962,9 @@ final class AppState: ObservableObject {
             enqueueDiagnosticEvent("deepgram_connection_error", category: .deepgram, level: .error)
             scheduleDeepgramReconnect(reason: "connection error")
         case .disconnected:
-            guard deepgramReconnectTask == nil else { return } // The retry owner intentionally closed it.
+            guard deepgramReconnectTask == nil,
+                  exhaustedReconnectConnection != deepgramService?.diagnosticConnectionGeneration else { return }
+            // A terminal close waits for the health monitor's backoff or an explicit retry.
             // An unplanned close still has the existing bounded retry owner.
             enqueueDiagnosticEvent("deepgram_unexpected_disconnect", category: .deepgram, level: .warning)
             scheduleDeepgramReconnect(reason: "unexpected disconnect")
@@ -2984,9 +2983,7 @@ final class AppState: ObservableObject {
         let credentialGeneration = clientAuthManager.credentialGeneration
         deepgramReconnectGeneration += 1
         let generation = deepgramReconnectGeneration
-        recordingRecoveryEvidence.begin(at: ProcessInfo.processInfo.systemUptime,
-            connection: service.diagnosticConnectionGeneration, replacement: true)
-        recordingDiagnosticAttempt?.degraded = true
+        exhaustedReconnectConnection = nil
         let reasonCode: String
         switch reason {
         case "language change": reasonCode = "language_change"
@@ -3064,11 +3061,14 @@ final class AppState: ObservableObject {
                     }
                 }
                 if !cutEstablished {
+                    self.recordingRecoveryEvidence.begin(at: ProcessInfo.processInfo.systemUptime,
+                        connection: service.diagnosticConnectionGeneration, replacement: true)
+                    self.recordingDiagnosticAttempt?.degraded = true
                     self.transcriptionHandoffActive = true
                     service.beginAudioHandoff(bytesPerSecond: multichannel ? 64000 : 32000)
                     cutEstablished = true
                     self.languageChangeStatus = requestedLanguage == nil ? nil : "Changing language…"
-                    if finishPendingFirst || self.sessionTranscribesOnDevice {
+                    if finishPendingFirst && (!self.sessionTranscribesOnDevice || requestedLanguage != nil) {
                         let draining = service.diagnosticConnectionGeneration
                         await service.gracefulDisconnect(leaveOpenIfCancelled: true)
                         guard isCurrent() else {
@@ -3094,9 +3094,12 @@ final class AppState: ObservableObject {
                 let connected = await service.waitForConnectionAttempt()
                 guard isCurrent() else { return }
                 if connected {
-                    // No capture yet is not a timestamp of zero. Wait boundedly for a real frame.
-                    let deadline = ContinuousClock.now.advanced(by: .seconds(1))
-                    while service.firstHandoffFrame == nil, ContinuousClock.now < deadline, isCurrent() {
+                    if DeepgramInitialFailure.allMessages.contains(self.recordingErrorMessage ?? "") { self.recordingErrorMessage = nil }
+                    self.enqueueDiagnosticEvent("deepgram_connected", category: .deepgram)
+                    // A connected engine can be quiet during ending grace or a capture stall.
+                    // Keep this cancellable owner until capture supplies the clock anchor;
+                    // lack of a frame is not a failed connection attempt.
+                    while service.firstHandoffFrame == nil, service.connectionState == .connected, isCurrent() {
                         try? await Task.sleep(for: .milliseconds(20))
                     }
                     guard isCurrent() else { return }
@@ -3124,9 +3127,18 @@ final class AppState: ObservableObject {
                     details: ["attempt": String(attempt + 1), "max_attempts": String(delays.count)])
             }
             guard isCurrent() else { return }
-            service.disconnect()
-            self.recordingErrorMessage = "Transcription could not restart. Recording continues; retry the connection or stop."
-            self.applyAudioRecoveryState(.degraded)
+            // Credential preparation can fail while the old engine is still healthy.
+            // Only close a connection once this owner has established the cut.
+            if cutEstablished { service.disconnect() }
+            self.exhaustedReconnectConnection = service.diagnosticConnectionGeneration
+            self.enqueueDiagnosticEvent("deepgram_reconnect_exhausted", category: .deepgram, level: .error,
+                details: ["recovery_reason": reasonCode])
+            if !cutEstablished, service.connectionState == .connected {
+                self.recordingErrorMessage = "Could not prepare a new connection. The current transcription is still active."
+            } else {
+                self.recordingErrorMessage = "Transcription could not restart. Recording continues; retry the connection or stop."
+                self.applyAudioRecoveryState(.degraded)
+            }
         }
     }
 
@@ -7899,6 +7911,7 @@ final class AppState: ObservableObject {
         transcriptionHandoffActive = false
         self.deepgramService?.cancelAudioHandoff()
         lastDeepgramReconnectScheduledAt = 0
+        exhaustedReconnectConnection = nil
         if deepgramService?.connectionState != .connected || deepgramService?.isDraining == true {
             deepgramService?.disconnect()
             scheduleDeepgramReconnect(reason: "manual retry")
@@ -9297,6 +9310,7 @@ final class AppState: ObservableObject {
         }
         if localLanguageResumeRequired, !willTranscribeOnDevice {
             recordingErrorMessage = Self.onDeviceTranscriptionNotReadyMessage
+            finishRecordingDiagnostics(failed: true)
             return
         }
         sessionTranscribesOnDevice = willTranscribeOnDevice
@@ -9333,6 +9347,7 @@ final class AppState: ObservableObject {
         transcriptionHandoffActive = false
         self.deepgramService?.cancelAudioHandoff()
         lastDeepgramReconnectScheduledAt = 0
+        exhaustedReconnectConnection = nil
         lastTranscriptReceivedAt = CFAbsoluteTimeGetCurrent()
         lastTranscriptStarvationRecoveryAt = 0
         consecutiveTranscriptRecoveries = 0
@@ -9811,6 +9826,7 @@ final class AppState: ObservableObject {
         transcriptionHandoffActive = false
         self.deepgramService?.cancelAudioHandoff()
         lastDeepgramReconnectScheduledAt = 0
+        exhaustedReconnectConnection = nil
         lastTranscriptHealthDebugLogAt = 0
         systemAudioInactiveSince = 0
         
@@ -10042,6 +10058,7 @@ final class AppState: ObservableObject {
         transcriptionHandoffActive = false
         self.deepgramService?.cancelAudioHandoff()
         lastDeepgramReconnectScheduledAt = 0
+        exhaustedReconnectConnection = nil
         lastTranscriptHealthDebugLogAt = 0
         pendingAudioRecoveryTransitionTask?.cancel()
         pendingAudioRecoveryTransitionTask = nil
