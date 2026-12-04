@@ -17,7 +17,7 @@ enum MeetingSyncDocument {
     /// time only when absent).
     static let knownKeys: Set<String> = [
         "folder_id", "folder_manual", "schema_version", "id", "title", "calendar_event_title", "start_time", "end_time", "updated_at",
-        "language", "pinned", "transcript_revision", "transcript_edited_at", "segments", "speaker_names", "speaker_overrides",
+        "language", "transcription_mode", "pinned", "transcript_revision", "transcript_edited_at", "segments", "speaker_names", "speaker_overrides",
         "self_speaker_ids", "summary", "action_items", "key_decisions", "topics", "discussion_flow", "notes", "insights_updated_at",
         "meddpicc", "questions", "doc_topics", "template", "external_source", "external_id", "external_url", "imported_at",
         "managed_session_id", "calendar_event_id", "attendees", "inferred_environment", "recorded_on", "speaker_emails",
@@ -66,6 +66,12 @@ enum MeetingSyncDocument {
         if doc["created_at"] == nil { doc["created_at"] = string(meeting.startTime) }
         doc["updated_at"] = string(meeting.updatedAt ?? fallbackUpdatedAt(meeting))
         doc["language"] = meeting.language
+        doc["transcription_mode"] = meeting.transcriptionModeRaw
+        // A never-switched fixed meeting can use the identical legacy calculation,
+        // avoiding repeated metadata pushing a long document over the 2 MB cap.
+        let compactLanguage = meeting.transcriptionModeRaw == nil && segments.allSatisfy {
+            $0.languageEvidenceRaw == "fixed" && $0.languageCodeRaw == meeting.language
+        }
         doc["pinned"] = meeting.isPinned
         doc["transcript_revision"] = meeting.transcriptRevision
         doc["transcript_edited_at"] = string(meeting.transcriptEditedAt)
@@ -80,6 +86,10 @@ enum MeetingSyncDocument {
                 s["final"] = segment.isFinal
                 s["confidence"] = segment.confidence
                 s["source"] = orNull(segment.sourceRaw)
+                if !compactLanguage {
+                    s["language_code"] = segment.languageCodeRaw
+                    s["language_evidence"] = segment.languageEvidenceRaw
+                }
                 return s
             }
         doc["speaker_names"] = meeting.speakerNames
@@ -237,6 +247,7 @@ enum MeetingSyncDocument {
         meeting.endTime = decoded.endTime
         meeting.updatedAt = decoded.updatedAt
         meeting.language = doc["language"] as? String ?? meeting.language
+        meeting.transcriptionModeRaw = doc["transcription_mode"] as? String
         meeting.isPinned = doc["pinned"] as? Bool ?? false
         meeting.transcriptRevision = decoded.transcriptRevision
         meeting.transcriptEditedAt = date(doc["transcript_edited_at"])
@@ -313,6 +324,8 @@ enum MeetingSyncDocument {
             let isFinal = s["final"] as? Bool ?? true
             let confidence = (s["confidence"] as? NSNumber)?.doubleValue ?? 1.0
             let source = s["source"] as? String
+            let languageCode = s["language_code"] as? String
+            let languageEvidence = s["language_evidence"] as? String
             if let current = existing[id], !kept.contains(id) {
                 if current.text != text { current.text = text }
                 if current.speaker != speaker { current.speaker = speaker }
@@ -320,10 +333,12 @@ enum MeetingSyncDocument {
                 if current.isFinal != isFinal { current.isFinal = isFinal }
                 if current.confidence != confidence { current.confidence = confidence }
                 if current.sourceRaw != source { current.sourceRaw = source }
+                current.languageCodeRaw = languageCode
+                current.languageEvidenceRaw = languageEvidence
                 kept.insert(id)
                 result.append(current)
             } else {
-                result.append(TranscriptSegment(id: id, text: text, speaker: speaker, timestamp: start, isFinal: isFinal, confidence: confidence, sourceRaw: source))
+                result.append(TranscriptSegment(id: id, text: text, speaker: speaker, timestamp: start, isFinal: isFinal, confidence: confidence, sourceRaw: source, languageCodeRaw: languageCode, languageEvidenceRaw: languageEvidence))
             }
         }
         for (id, segment) in existing where !kept.contains(id) { context.delete(segment) }

@@ -170,6 +170,7 @@ enum WebhookService {
                 let longestMonologueWords: Int
                 let questionsAsked: Int
                 let avgWordsPerTurn: Double
+                var languageCoverage: String? = nil
 
                 enum CodingKeys: String, CodingKey {
                     case speaker, fillers
@@ -181,6 +182,7 @@ enum WebhookService {
                     case longestMonologueWords = "longest_monologue_words"
                     case questionsAsked = "questions_asked"
                     case avgWordsPerTurn = "avg_words_per_turn"
+                    case languageCoverage = "language_coverage"
                 }
             }
 
@@ -209,7 +211,8 @@ enum WebhookService {
                 fillers: fillerMap,
                 longestMonologueWords: s.longestMonologueWords,
                 questionsAsked: s.questionsAsked,
-                avgWordsPerTurn: s.avgWordsPerTurn
+                avgWordsPerTurn: s.avgWordsPerTurn,
+                languageCoverage: s.languageCoverageNote
             )
         }
         return MeetingPayload.TrainingData(
@@ -333,7 +336,9 @@ enum WebhookService {
             )
         }
         let trainingSegments = meeting.segments.map {
-            TrainingMetrics.Segment(text: $0.text, speaker: $0.speaker, isFinal: $0.isFinal, timestamp: $0.timestamp)
+            TrainingMetrics.Segment(text: $0.text, speaker: $0.speaker, isFinal: $0.isFinal, timestamp: $0.timestamp,
+                languageCodeRaw: $0.languageCodeRaw,
+                languageEvidenceRaw: $0.languageEvidenceRaw)
         }
         let durationSec = meeting.endTime?.timeIntervalSince(meeting.startTime) ?? 0
         let training = trainingData(from: TrainingMetrics.compute(from: trainingSegments, duration: durationSec, language: meeting.language, names: speakerNames, selfIDs: selfIDs))

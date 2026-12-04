@@ -644,6 +644,8 @@ final class AppState: ObservableObject {
         let speaker: Int
         let timestamp: TimeInterval
         var sourceRaw: String? = nil
+        var languageCodeRaw: String? = nil
+        var languageEvidenceRaw: String? = nil
     }
 
     struct PersistedSegmentSnapshot: Sendable {
@@ -652,6 +654,8 @@ final class AppState: ObservableObject {
         let speaker: Int
         let timestamp: TimeInterval
         var sourceRaw: String? = nil
+        var languageCodeRaw: String? = nil
+        var languageEvidenceRaw: String? = nil
     }
 
     struct SegmentSyncPlan: Sendable {
@@ -1460,20 +1464,24 @@ final class AppState: ObservableObject {
     /// OpenAI. The editor shows the result for editing; nothing is saved here.
     func draftInsightTemplate(from description: String) async throws -> InsightTemplateDraft {
         let model = OpenAIModel.gpt6Luna
+        let revision = languageRequestRevision
+        let language = meetingLanguage
+        let result: InsightTemplateDraft
         if appMode == .managed, let minitiAPIService {
-            return try await minitiAPIService.draftInsightTemplate(
-                deviceId: DeviceIdentifier.getOrCreateDeviceId(),
-                description: description,
-                model: model.rawValue,
-                language: meetingLanguage
+            result = try await minitiAPIService.draftInsightTemplate(
+                deviceId: DeviceIdentifier.getOrCreateDeviceId(), description: description,
+                model: model.rawValue, language: language
+            )
+        } else {
+            guard let insightsService, !openaiApiKey.isEmpty else {
+                throw MinitiAPIService.ServiceError.serverError("add an OpenAI key in Settings → Account to draft templates")
+            }
+            result = try await insightsService.draftInsightTemplate(
+                description: description, model: model, apiKey: openaiApiKey, language: language
             )
         }
-        guard let insightsService, !openaiApiKey.isEmpty else {
-            throw MinitiAPIService.ServiceError.serverError("add an OpenAI key in Settings → Account to draft templates")
-        }
-        return try await insightsService.draftInsightTemplate(
-            description: description, model: model, apiKey: openaiApiKey, language: meetingLanguage
-        )
+        guard revision == languageRequestRevision, !Task.isCancelled else { throw CancellationError() }
+        return result
     }
 
     var hasLiveTemplateContent: Bool {
@@ -1646,10 +1654,23 @@ final class AppState: ObservableObject {
     @AppStorage("captureMicrophone") var captureMicrophone: Bool = true
     @AppStorage("defaultLanguage") var defaultLanguage: String = TranscriptionLanguage.english.rawValue
     @Published var meetingLanguage: String = TranscriptionLanguage.english.rawValue
+    @Published var transcriptionModeRaw: String?
+    var automaticTranscription: Bool { transcriptionModeRaw == "automatic" }
+    var transcriptionLanguageSelection: String { automaticTranscription ? "multi" : meetingLanguage }
+    var canUseAutomaticTranscription: Bool {
+        !onDeviceTranscriptionEnabled && !sessionTranscribesOnDevice
+            && (appMode == .byok || usageInfo?.transcriptionLanguagePolicy == 1)
+    }
     @Published private(set) var pendingTranscriptionLanguage: String?
     @Published private(set) var languageChangeStatus: String?
     private var transcriptionHandoffActive = false
     private var audioMeetingClockOrigin: TimeInterval = 0
+    @Published private(set) var languageTroubleSuggested = false
+    private var languageTrouble = LanguageTroubleEvidence()
+    func dismissLanguageTrouble() {
+        languageTrouble.dismissed = true
+        languageTroubleSuggested = false
+    }
     private var languageRequestRevision: UInt64 = 0
     private var localLanguageResumeRequired = false
 
@@ -1657,8 +1678,12 @@ final class AppState: ObservableObject {
     var canChangeTranscriptionLanguage: Bool { !isFinalizingMeeting && deepgramReconnectTask == nil }
 
     func requestTranscriptionLanguage(_ language: String) {
-        guard TranscriptionLanguage(rawValue: language) != nil, canChangeTranscriptionLanguage,
-              language != meetingLanguage else { return }
+        guard language == "multi" || TranscriptionLanguage(rawValue: language) != nil,
+              canChangeTranscriptionLanguage, language != transcriptionLanguageSelection else { return }
+        if language == "multi", !canUseAutomaticTranscription {
+            recordingErrorMessage = "Automatic needs supported cloud transcription. Choose a language to continue."
+            return
+        }
         let retainsLocalRoute = sessionTranscribesOnDevice || (currentMeeting != nil && recordingSpeakerTranscribesOnDevice)
         if retainsLocalRoute, OnDeviceTranscriptionSupport.tier(forCode: language) == .cloudOnly {
             recordingErrorMessage = "That language is not available on this device. The current language is still active."
@@ -1676,10 +1701,17 @@ final class AppState: ObservableObject {
     }
 
     private func applyTranscriptionLanguage(_ language: String) {
-        guard language != meetingLanguage else { return }
+        guard language != transcriptionLanguageSelection else { return }
         languageRequestRevision &+= 1
-        meetingLanguage = language
-        currentMeeting?.language = language
+        languageTrouble.resetEvidence()
+        languageTroubleSuggested = false
+        activeInvestigationTask?.cancel()
+        investigationRequestID = nil
+        isGeneratingInvestigation = false
+        transcriptionModeRaw = language == "multi" ? "automatic" : "fixed"
+        if language != "multi" { meetingLanguage = language }
+        currentMeeting?.language = meetingLanguage
+        currentMeeting?.transcriptionModeRaw = transcriptionModeRaw
     }
 
     func cancelLanguagePreparation() {
@@ -2306,6 +2338,8 @@ final class AppState: ObservableObject {
         /// Explicit capture source. Nil for legacy segments recorded before
         /// source tracking; those fall back to the reserved mic ID range.
         var source: TranscriptSource? = nil
+        var languageCodeRaw: String? = nil
+        var languageEvidenceRaw: String? = nil
 
         /// Whether this segment came from the local microphone (vs system/remote audio).
         /// Reads the explicit source; the ID-range check only covers legacy data.
@@ -2388,7 +2422,9 @@ final class AppState: ObservableObject {
                 speaker: existing.speaker,
                 timestamp: existing.timestamp,
                 isFinal: true,
-                source: existing.source ?? newSegment.source
+                source: existing.source ?? newSegment.source,
+                languageCodeRaw: newSegment.languageCodeRaw,
+                languageEvidenceRaw: newSegment.languageEvidenceRaw
             )
             return .replacedSuperset
         }
@@ -2452,6 +2488,7 @@ final class AppState: ObservableObject {
         speaker: Int,
         timestamp: TimeInterval,
         source: TranscriptSource? = nil,
+        language: SegmentLanguage = .init(code: nil, evidence: nil),
         into segments: inout [LiveSegment]
     ) -> FinalSegmentMergeResult? {
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -2464,7 +2501,8 @@ final class AppState: ObservableObject {
                 speaker: speaker,
                 timestamp: timestamp,
                 isFinal: true,
-                source: source
+                source: source,
+                languageCodeRaw: language.code, languageEvidenceRaw: language.evidence
             ),
             into: &segments
         )
@@ -2846,6 +2884,7 @@ final class AppState: ObservableObject {
         #endif
     }
 
+    private var liveInterimLanguage = SegmentLanguage(code: nil, evidence: "unknown")
     private var liveInterimSource: TranscriptSource?
 
     private func interimRevision(for segments: [DeepgramService.SpeakerSegment]) -> UInt64? {
@@ -2862,6 +2901,12 @@ final class AppState: ObservableObject {
         }
         // Skip empty updates
         guard !update.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return }
+        if isRecording, update.isFinal {
+            let suggested = languageTrouble.observe(text: update.text, confidence: update.confidence,
+                time: recordingDuration, generation: deepgramService?.diagnosticConnectionGeneration ?? 0,
+                source: update.source.rawValue, automatic: automaticTranscription)
+            if languageTroubleSuggested != suggested { languageTroubleSuggested = suggested }
+        }
         recordingDiagnosticAttempt?.transcript = true
         lastTranscriptReceivedAt = CFAbsoluteTimeGetCurrent()
         noteTranscriptWordsForGapEvidence()
@@ -2906,6 +2951,7 @@ final class AppState: ObservableObject {
             let presentedInterimSpeaker = canUseCandidateSpeaker ? candidateSpeaker : currentSpeaker
             let interim = transcriptCorrector?.apply(to: update.text) ?? update.text
             liveInterimSource = update.source
+            liveInterimLanguage = .init(code: update.languageCodeRaw, evidence: update.languageEvidenceRaw)
             transcriptRuntime.update(
                 interimText: interim,
                 currentSpeaker: presentedCurrentSpeaker,
@@ -2978,7 +3024,7 @@ final class AppState: ObservableObject {
         let now = CFAbsoluteTimeGetCurrent()
         if requestedLanguage == nil, reason != "speaker restoration", now - lastDeepgramReconnectScheduledAt < 1 { return }
         lastDeepgramReconnectScheduledAt = now
-        let originalLanguage = meetingLanguage
+        let originalLanguage = transcriptionLanguageSelection
         let meetingID = currentMeeting?.id
         let credentialGeneration = clientAuthManager.credentialGeneration
         deepgramReconnectGeneration += 1
@@ -3050,7 +3096,7 @@ final class AppState: ObservableObject {
                         self.recordingErrorMessage = "Add your Deepgram key in Settings before changing language. The current language is still active."
                         return
                     }
-                    let configured = await self.configureDeepgramCredentialForConnect()
+                    let configured = await self.configureDeepgramCredentialForConnect(language: targetLanguage, languageChange: requestedLanguage != nil)
                     guard isCurrent() else { return }
                     if !configured {
                         if requestedLanguage != nil, !cutEstablished {
@@ -4853,7 +4899,9 @@ final class AppState: ObservableObject {
                 speaker: segment.speaker,
                 timestamp: timestamp,
                 isFinal: true,
-                source: segment.source
+                source: segment.source,
+                languageCodeRaw: segment.languageCodeRaw,
+                languageEvidenceRaw: segment.languageEvidenceRaw
             )
 
             let mergeResult = Self.mergeFinalSegment(liveSegment, into: &updated)
@@ -5450,7 +5498,10 @@ final class AppState: ObservableObject {
         isExtractingDocsTopics = true
         defer { isExtractingDocsTopics = false }
 
-        guard let labels = await extractDocsTopicLabels(transcript: transcript, language: meetingLanguage) else {
+        let languageRevision = languageRequestRevision
+        let meetingID = currentMeeting?.id
+        guard let labels = await extractDocsTopicLabels(transcript: transcript, language: meetingLanguage,
+            mayApply: { self.languageRequestRevision == languageRevision && self.currentMeeting?.id == meetingID }) else {
             return // failure already surfaced via docsLookupError
         }
         let merged = Self.mergeDocTopics(existing: liveDocTopics, newLabels: labels)
@@ -5652,7 +5703,14 @@ final class AppState: ObservableObject {
             setLiveDocTopicState(id: id, state: .failed, errorMessage: "No transcript to look up yet.")
             return
         }
+        let languageRevision = languageRequestRevision
+        let meetingID = currentMeeting?.id
         let outcome = await resolveDocCard(topic: topic.label, transcript: transcript, language: meetingLanguage)
+        guard currentMeeting?.id == meetingID else { return }
+        guard languageRequestRevision == languageRevision else {
+            setLiveDocTopicState(id: id, state: .pending)
+            return
+        }
         applyLiveDocOutcome(outcome, toTopicID: id)
         saveCurrentMeetingIfNeeded()
         autoLookupPendingDocTopicsIfEligible()
@@ -6390,7 +6448,7 @@ final class AppState: ObservableObject {
         language: String? = nil
     ) async {
         guard let deepgramService else { return }
-        let appliedLanguage = language ?? meetingLanguage
+        let appliedLanguage = language ?? transcriptionLanguageSelection
         let meetingID = currentMeeting?.id
         let operation = deepgramReconnectGeneration
         let credentials = clientAuthManager.credentialGeneration
@@ -7115,7 +7173,9 @@ final class AppState: ObservableObject {
             text: segment.text.trimmingCharacters(in: .whitespacesAndNewlines),
             speaker: segment.speaker,
             timestamp: segment.timestamp,
-            sourceRaw: segment.source?.rawValue
+            sourceRaw: segment.source?.rawValue,
+            languageCodeRaw: segment.languageCodeRaw,
+            languageEvidenceRaw: segment.languageEvidenceRaw
         )
     }
 
@@ -7522,6 +7582,7 @@ final class AppState: ObservableObject {
             notes: preparedNotes
         )
         meeting.language = meetingLanguage
+        meeting.transcriptionModeRaw = transcriptionModeRaw
         meeting.recordedOnRaw = RecordingDevice.current.rawValue
         // A meeting recorded under private mode never goes to the cloud, even after private
         // mode is turned off; the per-meeting action in History can change that later.
@@ -7534,6 +7595,9 @@ final class AppState: ObservableObject {
             meeting.calendarEventTitle = calendarEvent.title
             meeting.attendees = calendarEvent.attendees.map { $0.toMeetingAttendee() }
         }
+        languageTrouble = LanguageTroubleEvidence()
+        languageTroubleSuggested = false
+        liveInterimLanguage = .init(code: nil, evidence: "unknown")
         currentMeeting = meeting
         selectedCalendarEvent = calendarEvent
         currentTitleSuffix = calendarEvent?.title ?? ""
@@ -8455,7 +8519,9 @@ final class AppState: ObservableObject {
                     timestamp: $0.timestamp,
                     isFinal: $0.isFinal,
                     confidence: $0.confidence,
-                    sourceRaw: $0.sourceRaw
+                    sourceRaw: $0.sourceRaw,
+                    languageCodeRaw: $0.languageCodeRaw,
+                    languageEvidenceRaw: $0.languageEvidenceRaw
                 )
             }
         meeting.markTranscriptEdited()
@@ -8536,6 +8602,7 @@ final class AppState: ObservableObject {
         
         currentMeeting = interrupted
         meetingLanguage = interrupted.language
+        transcriptionModeRaw = interrupted.transcriptionModeRaw
         
         // Reconstruct liveSegments from persisted TranscriptSegments
         liveSegments = interrupted.segments
@@ -8548,7 +8615,9 @@ final class AppState: ObservableObject {
                     speaker: seg.speaker,
                     timestamp: seg.timestamp,
                     isFinal: seg.isFinal,
-                    source: seg.source
+                    source: seg.source,
+                    languageCodeRaw: seg.languageCodeRaw,
+                    languageEvidenceRaw: seg.languageEvidenceRaw
                 )
             }
         
@@ -8786,7 +8855,9 @@ final class AppState: ObservableObject {
                 text: $0.text,
                 speaker: $0.speaker,
                 isFinal: $0.isFinal,
-                timestamp: $0.timestamp
+                timestamp: $0.timestamp,
+                languageCodeRaw: $0.languageCodeRaw,
+                languageEvidenceRaw: $0.languageEvidenceRaw
             )
         }
         trainingMetrics = TrainingMetrics.compute(from: segments, duration: recordingDuration, language: meetingLanguage, names: liveSpeakerNames, selfIDs: liveSpeakerLabelSelfIDs)
@@ -8800,7 +8871,9 @@ final class AppState: ObservableObject {
                 text: $0.text,
                 speaker: $0.speaker,
                 isFinal: $0.isFinal,
-                timestamp: $0.timestamp
+                timestamp: $0.timestamp,
+                languageCodeRaw: $0.languageCodeRaw,
+                languageEvidenceRaw: $0.languageEvidenceRaw
             )
         }
         let duration = recordingDuration
@@ -9026,7 +9099,9 @@ final class AppState: ObservableObject {
                 text: $0.text,
                 speaker: $0.speaker,
                 timestamp: $0.timestamp,
-                sourceRaw: $0.sourceRaw
+                sourceRaw: $0.sourceRaw,
+                languageCodeRaw: $0.languageCodeRaw,
+                languageEvidenceRaw: $0.languageEvidenceRaw
             )
         }
         let finalSegmentSnapshots = payload.finalSegments
@@ -9173,6 +9248,8 @@ final class AppState: ObservableObject {
             return existing.text != segment.text ||
                 existing.speaker != segment.speaker ||
                 existing.sourceRaw != segment.sourceRaw ||
+                existing.languageCodeRaw != segment.languageCodeRaw ||
+                existing.languageEvidenceRaw != segment.languageEvidenceRaw ||
                 abs(existing.timestamp - segment.timestamp) > 0.001
         }
 
@@ -9204,6 +9281,8 @@ final class AppState: ObservableObject {
                 existing.timestamp = upsert.timestamp
                 existing.isFinal = true
                 existing.sourceRaw = upsert.sourceRaw
+                existing.languageCodeRaw = upsert.languageCodeRaw
+                existing.languageEvidenceRaw = upsert.languageEvidenceRaw
             } else {
                 let newSegment = TranscriptSegment(
                     id: upsert.id,
@@ -9211,7 +9290,9 @@ final class AppState: ObservableObject {
                     speaker: upsert.speaker,
                     timestamp: upsert.timestamp,
                     isFinal: true,
-                    sourceRaw: upsert.sourceRaw
+                    sourceRaw: upsert.sourceRaw,
+                    languageCodeRaw: upsert.languageCodeRaw,
+                    languageEvidenceRaw: upsert.languageEvidenceRaw
                 )
                 insertedSegments.append(newSegment)
                 existingByID[upsert.id] = newSegment
@@ -9305,6 +9386,11 @@ final class AppState: ObservableObject {
         if onDeviceTranscriptionBlocksStart {
             DebugLogger.shared.log(.app, "startRecording refused: on-device transcription model not ready and cloud fallback off")
             recordingErrorMessage = onDeviceTranscriptionRefusalMessage
+            finishRecordingDiagnostics(failed: true)
+            return
+        }
+        if automaticTranscription, !canUseAutomaticTranscription {
+            recordingErrorMessage = "Automatic transcription is not available with the current service or on-device engine. Choose a language to continue."
             finishRecordingDiagnostics(failed: true)
             return
         }
@@ -9405,7 +9491,7 @@ final class AppState: ObservableObject {
         // needs to await its model handles, and that happens just ahead of capture start.
         if !sessionTranscribesOnDevice {
             deepgramService.connect(
-                language: meetingLanguage,
+                language: transcriptionLanguageSelection,
                 personalDictionaryTerms: PersonalDictionaryPreferences.currentTerms(),
                 sessionKeyterms: deepgramSessionKeyterms(),
                 multichannel: useMultichannel,
@@ -9616,9 +9702,11 @@ final class AppState: ObservableObject {
     /// Ensures managed JWT is fresh (refreshing via `/api/session` if needed), then configures Deepgram.
     /// - Returns: `false` when managed mode cannot obtain a usable credential.
     @discardableResult
-    private func configureDeepgramCredentialForConnect() async -> Bool {
+    private func configureDeepgramCredentialForConnect(language: String? = nil, languageChange: Bool = false) async -> Bool {
         if appMode == .managed {
-            let ok = await refreshManagedDeepgramCredentialIfNeeded(trigger: "reconnect")
+            let ok = languageChange
+                ? await refreshManagedDeepgramCredential(trigger: "language change", language: language)
+                : await refreshManagedDeepgramCredentialIfNeeded(trigger: "reconnect")
             guard ok else { return false }
         }
         configureDeepgramServiceCredential()
@@ -9634,12 +9722,18 @@ final class AppState: ObservableObject {
     
     /// Always requests a new managed session JWT from the backend.
     @discardableResult
-    func refreshManagedDeepgramCredential(trigger: String) async -> Bool {
+    func refreshManagedDeepgramCredential(trigger: String, language: String? = nil) async -> Bool {
+        let requestEpoch = managedGrantEpoch
         if trigger == "start", managedRecordingID == nil { managedRecordingID = UUID() }
-        if let managedGrantTask { return await managedGrantTask.value }
+        if let managedGrantTask {
+            let succeeded = await managedGrantTask.value
+            guard requestEpoch == managedGrantEpoch else { return false }
+            if language == nil || !succeeded { return succeeded }
+            // A switch needs its own metadata renewal after an already pending refresh.
+        }
         let epoch = managedGrantEpoch
         let taskID = UUID()
-        let task = Task { await performManagedDeepgramCredentialRefresh(trigger: trigger, epoch: epoch) }
+        let task = Task { await performManagedDeepgramCredentialRefresh(trigger: trigger, epoch: epoch, language: language ?? transcriptionLanguageSelection) }
         managedGrantTask = task
         managedGrantTaskID = taskID
         let result = await task.value
@@ -9650,7 +9744,7 @@ final class AppState: ObservableObject {
         return result
     }
 
-    private func performManagedDeepgramCredentialRefresh(trigger: String, epoch: UUID) async -> Bool {
+    private func performManagedDeepgramCredentialRefresh(trigger: String, epoch: UUID, language: String) async -> Bool {
         // Screenshot scenes are seeded and offline; never surface a session error there.
         guard !ScreenshotMode.isActive else { return true }
         guard appMode == .managed else { return true }
@@ -9675,7 +9769,7 @@ final class AppState: ObservableObject {
             guard trigger == "start" || existing != nil else { return false }
             let requestedRecording = existing?.accountingVersion == 1 ? nil : (existing?.recordingID ?? managedRecordingID)
             if existing == nil { managedStartMayHaveV2Root = true }
-            let session = try await minitiAPIService.requestSession(deviceId: deviceId, model: "nova-3",
+            let session = try await minitiAPIService.requestSession(deviceId: deviceId, model: "nova-3", language: language,
                 recordingID: requestedRecording,
                 renewalSessionID: existing?.accountingVersion == 2 ? existing?.sessionId : nil,
                 expectedOwner: (account, generation))
@@ -9801,6 +9895,7 @@ final class AppState: ObservableObject {
         let stoppedInterimText = interimText
         let stoppedInterimSpeaker = interimSpeaker ?? currentSpeaker
         let stoppedInterimTimestamp = recordingDuration
+        let stoppedInterimLanguage = liveInterimLanguage
         
         sampleRecordingDiagnostics()
         isRecording = false
@@ -9914,7 +10009,8 @@ final class AppState: ObservableObject {
                 preserveStoppedInterimTranscript(
                     stoppedInterimText,
                     speaker: stoppedInterimSpeaker,
-                    timestamp: stoppedInterimTimestamp
+                    timestamp: stoppedInterimTimestamp,
+                    language: stoppedInterimLanguage
                 )
                 #if os(macOS)
                 flushAllPendingMicSegments()
@@ -10011,13 +10107,15 @@ final class AppState: ObservableObject {
     private func preserveStoppedInterimTranscript(
         _ text: String,
         speaker: Int,
-        timestamp: TimeInterval
+        timestamp: TimeInterval,
+        language: SegmentLanguage
     ) {
         var updated = liveSegments
         guard let result = Self.mergeStoppedInterimTranscript(
             text,
             speaker: speaker,
             timestamp: timestamp,
+            language: language,
             into: &updated
         ) else { return }
 
@@ -10035,6 +10133,8 @@ final class AppState: ObservableObject {
     
     /// Clears current session state (moves meeting to history)
     private func clearCurrentSession() {
+        languageTrouble = LanguageTroubleEvidence()
+        languageTroubleSuggested = false
         localLanguageResumeRequired = false
         languageRequestRevision &+= 1
         if let recordingSpeakerSessionID { onDeviceDiarization.discardSession(expectedID: recordingSpeakerSessionID) }
@@ -10173,6 +10273,7 @@ final class AppState: ObservableObject {
         
         // Reset language to default for next meeting
         meetingLanguage = defaultLanguage
+        transcriptionModeRaw = nil
         
         // Reset managed session state
         currentSessionId = nil
@@ -14322,6 +14423,7 @@ final class AppState: ObservableObject {
     private func observedFetchInvestigation(requestID: UUID) async {
         guard investigationRequestID == requestID else { return }
         let meetingIDAtRequest = currentMeeting?.id
+        let languageRevision = languageRequestRevision
         let scope = activeInvestigationScope
         let focus = activeInvestigationFocus
         let meetingContext = Self.investigationMeetingContext(
@@ -14356,7 +14458,7 @@ final class AppState: ObservableObject {
                     defer { rootURL.stopAccessingSecurityScopedResource() }
                     return try Self.buildCodebaseSnapshot(rootURL: rootURL, focus: focus)
                 }.value
-                guard investigationRequestID == requestID, !Task.isCancelled else { return }
+                guard languageRequestRevision == languageRevision, investigationRequestID == requestID, !Task.isCancelled else { return }
                 codebaseContext = snapshot.context
                 referencedFiles = snapshot.files
                 guard !snapshot.context.isEmpty else {
@@ -14365,7 +14467,7 @@ final class AppState: ObservableObject {
                     return
                 }
             } catch {
-                guard investigationRequestID == requestID, !Task.isCancelled else { return }
+                guard languageRequestRevision == languageRevision, investigationRequestID == requestID, !Task.isCancelled else { return }
                 investigationError = "couldn't read the selected codebase. choose it again in Settings"
                 isGeneratingInvestigation = false
                 return
@@ -14415,9 +14517,9 @@ final class AppState: ObservableObject {
                 )
             }
 
-            guard investigationRequestID == requestID,
+            guard languageRequestRevision == languageRevision, investigationRequestID == requestID,
                   !Task.isCancelled,
-                  currentMeeting?.id == meetingIDAtRequest else {
+                  currentMeeting?.id == meetingIDAtRequest, languageRevision == languageRequestRevision else {
                 isGeneratingInvestigation = false
                 return
             }
@@ -14427,7 +14529,7 @@ final class AppState: ObservableObject {
                 investigationResult = result
             }
         } catch {
-            guard investigationRequestID == requestID,
+            guard languageRequestRevision == languageRevision, investigationRequestID == requestID,
                   !Task.isCancelled,
                   AIRequestDiagnostics.category(error) != "cancelled" else {
                 reportAIRequestFailure(error, mode: "investigation", stage: "helper", category: investigationRequestID == requestID ? "cancelled" : "superseded")
@@ -14813,7 +14915,6 @@ final class AppState: ObservableObject {
 
         // Walk backwards over liveSegments and break out as soon as we cross the
         // window boundary — avoids filtering the whole segment array.
-        let fillers = fillerTokens(for: meetingLanguage)
         var youWordCount = 0
         var fillerCount = 0
         var sawAnyWindowSegment = false
@@ -14822,6 +14923,9 @@ final class AppState: ObservableObject {
             if seg.timestamp < windowStart { break }
             if seg.timestamp > windowEnd { continue }
             if !targetSpeakers.contains(seg.speaker) { continue }
+            guard let language = SegmentLanguage(code: seg.languageCodeRaw, evidence: seg.languageEvidenceRaw)
+                .metricLanguage(legacyLanguage: meetingLanguage) else { continue }
+            let fillers = fillerTokens(for: language)
             sawAnyWindowSegment = true
             let tokens = TrainingMetrics.tokenize(seg.text)
             youWordCount += tokens.count
@@ -15218,3 +15322,31 @@ final class AppStoreSubscriptionService: ObservableObject {
     }
 }
 #endif
+
+
+/// Bounded recognition-trouble evidence, never a guessed acoustic language.
+nonisolated struct LanguageTroubleEvidence {
+    var dismissed = false
+    private var generation: UInt64?
+    private var samples: [String: [TimeInterval]] = [:]
+    private var lastSuggestion: TimeInterval?
+    private var suggested = false
+    mutating func resetEvidence() { samples.removeAll(); suggested = false }
+    mutating func observe(text: String, confidence: Double, time: TimeInterval,
+                          generation: UInt64, source: String, automatic: Bool) -> Bool {
+        if self.generation != generation { self.generation = generation; resetEvidence() }
+        guard !automatic, !dismissed else { resetEvidence(); return false }
+        guard !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return suggested }
+        guard confidence.isFinite, confidence > 0, confidence < 0.65 else {
+            samples[source] = []; return suggested
+        }
+        var recent = (samples[source] ?? []).filter { time - $0 <= 30 }
+        if recent.last != time { recent.append(time) }
+        samples[source] = Array(recent.suffix(16))
+        if recent.count >= 3, time - (recent.first ?? time) >= 10,
+           lastSuggestion.map({ time - $0 >= 60 }) ?? true {
+            suggested = true; lastSuggestion = time
+        }
+        return suggested
+    }
+}

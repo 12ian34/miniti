@@ -1,3 +1,6 @@
-- improvement: App Store purchases and renewals are checked with your miniti account
-- improvement: preparations for subscriptions that stay with your account when you change devices
-- fix: fewer unnecessary transcription restarts when only background noise is present
+- new: change transcription language during a meeting without starting a new recording
+- new: Automatic transcribes mixed-language calls with cloud transcription
+- improvement: summaries follow your selected language when a call uses multiple languages
+- improvement: check the language from a quiet prompt when transcription repeatedly struggles
+- improvement: Coaching counts fillers in each segment's language and shows when language coverage is incomplete
+- fix: a warning appears when a slow connection loses audio or the final transcription cannot finish

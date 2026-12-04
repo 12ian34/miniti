@@ -845,6 +845,7 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
     private var authorizationScheme: DeepgramAuthorizationScheme = .token
     private var isConnected = false
     private var socketIsOpen = false
+    private var connectionLanguage = "en"
     private var connectionGeneration: UInt64 = 0
     var diagnosticConnectionGeneration: UInt64 { connectionGeneration }
     nonisolated let transportEvidence = AudioTransportEvidence()
@@ -951,6 +952,8 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
         let channelIndex: Int?
         /// Explicit capture source for this response.
         let source: TranscriptSource
+        var languageCodeRaw: String? = nil
+        var languageEvidenceRaw: String? = nil
         var speakerSeparationUnavailable: Bool = false
         var speakerTimelineID: UUID? = nil
 
@@ -961,6 +964,7 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
             let confidence: Double
             let speaker: Int
             let speakerConfidence: Double?
+            var language: String? = nil
         }
     }
 
@@ -978,6 +982,8 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
         let channelIndex: Int?
         /// Explicit capture source for this segment.
         let source: TranscriptSource
+        var languageCodeRaw: String? = nil
+        var languageEvidenceRaw: String? = nil
     }
     
     // Track info about each speaker
@@ -1128,6 +1134,7 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
         preserveSpeakerIdentities: Bool = false,
         onDeviceSpeakerTimeline: OnDeviceSpeakerTimeline? = nil
     ) {
+        connectionLanguage = language
         guard !credential.isEmpty else {
             DebugLogger.shared.log(.deepgram, "No credential — cannot connect")
             error = DeepgramError.noApiKey
@@ -1228,6 +1235,7 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
         preserveSpeakerIdentities: Bool = false,
         onDeviceSpeakerTimeline: OnDeviceSpeakerTimeline? = nil
     ) {
+        connectionLanguage = language
         if webSocketTask != nil || _localSession != nil {
             disconnect()
         }
@@ -1668,6 +1676,7 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
                         let identity = self.speakerIdentityState
                         let timeline = self._onDeviceTimeline
                         let requireLabels = self.requiresProviderSpeakerLabels
+                        let language = self.connectionLanguage
                         let parsed = await Task.detached(priority: .userInitiated) {
                             Self.processTranscriptJSON(
                                 json,
@@ -1676,7 +1685,8 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
                                 segmentationState: state,
                                 identityState: identity,
                                 speakerTimeline: timeline,
-                                requiresProviderSpeakerLabels: requireLabels
+                                requiresProviderSpeakerLabels: requireLabels,
+                                connectionLanguage: language
                             )
                         }.value
                         guard generation == self.connectionGeneration,
@@ -1746,7 +1756,8 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
         segmentationState: SegmentationState,
         identityState: SpeakerIdentityState,
         speakerTimeline: OnDeviceSpeakerTimeline? = nil,
-        requiresProviderSpeakerLabels: Bool = false
+        requiresProviderSpeakerLabels: Bool = false,
+        connectionLanguage: String = "en"
     ) -> BackgroundParseResult {
         guard let data = json.data(using: .utf8) else { return .ignored }
         if isSpeechStartedMessage(json) { return .speechStarted }
@@ -1769,14 +1780,16 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
             segmentationState: segmentationState,
             identityState: identityState,
             speakerTimeline: speakerTimeline,
-            requiresProviderSpeakerLabels: requiresProviderSpeakerLabels
+            requiresProviderSpeakerLabels: requiresProviderSpeakerLabels,
+            connectionLanguage: connectionLanguage
         )
     }
 
     /// Test seam for the JSON entry point (speech-started short circuit, decode failures).
     nonisolated static func processTranscriptJSONForTesting(
         _ json: String,
-        segmentationState: SegmentationState
+        segmentationState: SegmentationState,
+        connectionLanguage: String = "en"
     ) -> BackgroundParseResult {
         processTranscriptJSON(
             json,
@@ -1784,7 +1797,8 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
             monoSource: .microphone,
             segmentationState: segmentationState,
             identityState: SpeakerIdentityState(),
-            speakerTimeline: nil
+            speakerTimeline: nil,
+            connectionLanguage: connectionLanguage
         )
     }
 
@@ -1797,7 +1811,8 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
         segmentationState: SegmentationState,
         identityState: SpeakerIdentityState,
         speakerTimeline: OnDeviceSpeakerTimeline? = nil,
-        requiresProviderSpeakerLabels: Bool = false
+        requiresProviderSpeakerLabels: Bool = false,
+        connectionLanguage: String = "en"
     ) -> BackgroundParseResult {
         guard let alternative = response.channel?.alternatives.first else { return .ignored }
         let deepgramIsFinal = response.isFinal ?? false
@@ -1843,18 +1858,21 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
                 end: word.end,
                 confidence: word.confidence,
                 speaker: appSpeaker,
-                speakerConfidence: separationUnavailable ? 0 : provider.confidence
+                speakerConfidence: separationUnavailable ? 0 : provider.confidence,
+                language: word.language
             )
         }
 
         var nextState = segmentationState
         let segments: [SpeakerSegment]
+        let language = SegmentLanguage.resolve(connectionLanguage: connectionLanguage, wordLanguages: words.map(\.language))
         if separationUnavailable, let first = words.first, let last = words.last {
             // The usual promotion gate must not keep assigning new words to the
             // last known person once separation is unavailable.
             segments = [SpeakerSegment(id: UUID(), speaker: first.speaker,
                 text: words.map(\.text).joined(separator: " "), startTime: first.start, endTime: last.end,
-                isFinal: isFinal, confidence: alternative.confidence, channelIndex: streamChannel, source: source)]
+                isFinal: isFinal, confidence: alternative.confidence, channelIndex: streamChannel, source: source,
+                languageCodeRaw: language.code, languageEvidenceRaw: language.evidence)]
             if isFinal { nextState.lastCommittedSpeakerBySource[source] = first.speaker }
         } else {
             segments = segmentBySpeaker(
@@ -1863,7 +1881,8 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
             confidence: alternative.confidence,
             channelIndex: streamChannel,
             source: source,
-            state: &nextState
+            state: &nextState,
+            connectionLanguage: connectionLanguage
         )
         }
         if isFinal {
@@ -1884,6 +1903,8 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
             words: words,
             channelIndex: streamChannel,
             source: source,
+            languageCodeRaw: language.code,
+            languageEvidenceRaw: language.evidence,
             speakerSeparationUnavailable: separationUnavailable,
             speakerTimelineID: speakerTimeline?.id
         )
@@ -1922,6 +1943,7 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
         let mono = monoSource
         let identity = speakerIdentityState
         let timeline = _onDeviceTimeline
+        let language = connectionLanguage
         Task { @MainActor [weak self] in
             let parsed = await Task.detached(priority: .userInitiated) {
                 Self.processTranscriptResponse(
@@ -1930,7 +1952,8 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
                     monoSource: mono,
                     segmentationState: state,
                     identityState: identity,
-                    speakerTimeline: timeline
+                    speakerTimeline: timeline,
+                    connectionLanguage: language
                 )
             }.value
             guard let self, generation == self.connectionGeneration else { return }
@@ -1979,7 +2002,7 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
     #if MINITI_TEST_HOST
     func receiveSocketJSONForTesting(_ json: String) {
         applyBackgroundParseResult(Self.processTranscriptJSON(json, isMultichannel: isMultichannel,
-            monoSource: monoSource, segmentationState: .init(), identityState: speakerIdentityState))
+            monoSource: monoSource, segmentationState: .init(), identityState: speakerIdentityState, connectionLanguage: connectionLanguage))
     }
     #endif
 
@@ -2087,7 +2110,8 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
         confidence: Double,
         channelIndex: Int? = nil,
         source: TranscriptSource = .unknown,
-        state: inout SegmentationState
+        state: inout SegmentationState,
+        connectionLanguage: String = "en"
     ) -> [SpeakerSegment] {
         guard !words.isEmpty else { return [] }
         
@@ -2210,7 +2234,9 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
                             isFinal: isFinal,
                             confidence: confidence,
                             channelIndex: channelIndex,
-                            source: source
+                            source: source,
+                            languageCodeRaw: SegmentLanguage.resolve(connectionLanguage: connectionLanguage, wordLanguages: currentWords.map(\.language)).code,
+                            languageEvidenceRaw: SegmentLanguage.resolve(connectionLanguage: connectionLanguage, wordLanguages: currentWords.map(\.language)).evidence
                         )
                         segments.append(segment)
                     }
@@ -2241,7 +2267,9 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
                 isFinal: isFinal,
                 confidence: confidence,
                 channelIndex: channelIndex,
-                source: source
+                source: source,
+                languageCodeRaw: SegmentLanguage.resolve(connectionLanguage: connectionLanguage, wordLanguages: currentWords.map(\.language)).code,
+                languageEvidenceRaw: SegmentLanguage.resolve(connectionLanguage: connectionLanguage, wordLanguages: currentWords.map(\.language)).evidence
             )
             segments.append(segment)
         }
@@ -2415,9 +2443,11 @@ struct DeepgramResponse: Codable, Sendable {
         let confidence: Double
         let speaker: Int?
         let speakerConfidence: Double?
+        let language: String?
         
         enum CodingKeys: String, CodingKey {
             case word
+            case language
             case punctuatedWord = "punctuated_word"
             case start
             case end
@@ -2433,7 +2463,8 @@ struct DeepgramResponse: Codable, Sendable {
             end: Double,
             confidence: Double,
             speaker: Int?,
-            speakerConfidence: Double?
+            speakerConfidence: Double?,
+            language: String? = nil
         ) {
             self.word = word
             self.punctuatedWord = punctuatedWord
@@ -2442,6 +2473,7 @@ struct DeepgramResponse: Codable, Sendable {
             self.confidence = confidence
             self.speaker = speaker
             self.speakerConfidence = speakerConfidence
+            self.language = language
         }
         
         init(from decoder: Decoder) throws {
@@ -2453,6 +2485,7 @@ struct DeepgramResponse: Codable, Sendable {
             confidence = try container.decodeIfPresent(Double.self, forKey: .confidence) ?? 0.0
             speaker = try container.decodeIfPresent(Int.self, forKey: .speaker)
             speakerConfidence = try container.decodeIfPresent(Double.self, forKey: .speakerConfidence)
+            language = try? container.decodeIfPresent(String.self, forKey: .language)
         }
     }
 }

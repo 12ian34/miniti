@@ -912,7 +912,9 @@ struct HistoricalSavedTrainingContent_iOS: View {
                 text: $0.text,
                 speaker: $0.speaker,
                 isFinal: $0.isFinal,
-                timestamp: $0.timestamp
+                timestamp: $0.timestamp,
+                languageCodeRaw: $0.languageCodeRaw,
+                languageEvidenceRaw: $0.languageEvidenceRaw
             )
         }
         let duration = meeting.endTime?.timeIntervalSince(meeting.startTime) ?? 0
@@ -931,7 +933,7 @@ struct HistoricalSavedTrainingContent_iOS: View {
         VStack(alignment: .leading, spacing: 16) {
             ForEach(speakerPresentations) { presentation in
                 let speaker = presentation.summary
-                if speaker.totalFillers > 0 || speaker.isLocalMic {
+                if speaker.totalFillers > 0 || speaker.isLocalMic || !speaker.hasCompleteFillerCoverage {
                     HistoricalDetailBlock_iOS(
                         title: "fillers: \(speaker.speakerLabel.lowercased())",
                         color: speaker.isLocalMic ? ColorPalette.Coaching.fillers : ColorPalette.Text.meta,
@@ -939,14 +941,17 @@ struct HistoricalSavedTrainingContent_iOS: View {
                     ) {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 12) {
-                                Text("total \(speaker.totalFillers)")
+                                Text(speaker.hasFillerCoverage ? "total \(speaker.totalFillers)" : "total —")
                                     .font(.system(size: 11, weight: .medium, design: .default))
                                     .foregroundStyle(Color(hex: "E6EDF3"))
-                                Text("per min \(String(format: "%.1f", speaker.fillersPerMinute))")
+                                Text(speaker.hasCompleteFillerCoverage ? "per min \(String(format: "%.1f", speaker.fillersPerMinute))" : "per min —")
                                     .font(.system(size: 11, weight: .medium, design: .default))
                                     .foregroundStyle(Color(hex: "8B949E"))
                             }
                             
+                            if let note = speaker.languageCoverageNote {
+                                Text(note).font(.caption).foregroundStyle(ColorPalette.Text.dim)
+                            }
                             if presentation.hasMultipleDetails {
                                 Button {
                                     toggleDetails(for: presentation.id)
@@ -1058,7 +1063,7 @@ struct HistoricalSavedTrainingContent_iOS: View {
                 .font(.system(size: 11, weight: .semibold, design: .default))
                 .foregroundStyle(speaker.isLocalMic ? ColorPalette.Accent.green : ColorPalette.Text.secondary)
             if speaker.fillers.isEmpty {
-                Text("no fillers detected")
+                Text(speaker.languageCoverageNote ?? "no fillers detected")
                     .font(.system(size: 11, weight: .regular, design: .default))
                     .foregroundStyle(ColorPalette.Text.meta)
             } else {

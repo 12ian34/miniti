@@ -512,7 +512,9 @@ private struct LiveTrainingContent_iOSPlain: View {
             wordsPerMinute: Double(totalExternalWords) / max(metrics.durationMinutes, 0.01),
             longestMonologueWords: longestExternalMonologue,
             questionsAsked: totalExternalQuestions,
-            avgWordsPerTurn: totalExternalSegments > 0 ? Double(totalExternalWords) / Double(totalExternalSegments) : 0
+            avgWordsPerTurn: totalExternalSegments > 0 ? Double(totalExternalWords) / Double(totalExternalSegments) : 0,
+            excludedLanguageSegments: externalSpeakers.reduce(0) { $0 + $1.excludedLanguageSegments },
+            legacyLanguageSegments: externalSpeakers.reduce(0) { $0 + $1.legacyLanguageSegments }
         )
         
         return localSpeakers + [others]
@@ -521,7 +523,7 @@ private struct LiveTrainingContent_iOSPlain: View {
     var body: some View {
         VStack(alignment: .leading, spacing: 16) {
             ForEach(displaySpeakers) { speaker in
-                if speaker.totalFillers > 0 || speaker.isLocalMic {
+                if speaker.totalFillers > 0 || speaker.isLocalMic || !speaker.hasCompleteFillerCoverage {
                     InsightsPlainBlock_iOS(
                         title: "fillers: \(speaker.speakerLabel.lowercased())",
                         color: speaker.isLocalMic ? ColorPalette.Coaching.fillers : ColorPalette.Text.meta,
@@ -529,14 +531,17 @@ private struct LiveTrainingContent_iOSPlain: View {
                     ) {
                         VStack(alignment: .leading, spacing: 8) {
                             HStack(spacing: 12) {
-                                Text("total \(speaker.totalFillers)")
+                                Text(speaker.hasFillerCoverage ? "total \(speaker.totalFillers)" : "total —")
                                     .font(.system(size: 11, weight: .medium, design: .default))
                                     .foregroundStyle(Color(hex: "E6EDF3"))
-                                Text("per min \(String(format: "%.1f", speaker.fillersPerMinute))")
+                                Text(speaker.hasCompleteFillerCoverage ? "per min \(String(format: "%.1f", speaker.fillersPerMinute))" : "per min —")
                                     .font(.system(size: 11, weight: .medium, design: .default))
                                     .foregroundStyle(Color(hex: "8B949E"))
                             }
                             
+                            if let note = speaker.languageCoverageNote {
+                                Text(note).font(.caption).foregroundStyle(ColorPalette.Text.dim)
+                            }
                             if speaker.speakerLabel != "Others" && !speaker.fillers.isEmpty {
                                 VStack(alignment: .leading, spacing: 4) {
                                     ForEach(speaker.fillers) { entry in
@@ -1585,7 +1590,9 @@ struct TrainingContent: View {
             wordsPerMinute: Double(totalExternalWords) / max(metrics.durationMinutes, 0.01),
             longestMonologueWords: longestExternalMonologue,
             questionsAsked: totalExternalQuestions,
-            avgWordsPerTurn: totalExternalSegments > 0 ? Double(totalExternalWords) / Double(totalExternalSegments) : 0
+            avgWordsPerTurn: totalExternalSegments > 0 ? Double(totalExternalWords) / Double(totalExternalSegments) : 0,
+            excludedLanguageSegments: externalSpeakers.reduce(0) { $0 + $1.excludedLanguageSegments },
+            legacyLanguageSegments: externalSpeakers.reduce(0) { $0 + $1.legacyLanguageSegments }
         )
         
         return localSpeakers + [others]
@@ -1598,7 +1605,7 @@ struct TrainingContent: View {
             } else {
                 // Filler words (You first, then others)
                 ForEach(displaySpeakers) { speaker in
-                    if speaker.totalFillers > 0 || speaker.isLocalMic {
+                    if speaker.totalFillers > 0 || speaker.isLocalMic || !speaker.hasCompleteFillerCoverage {
                         FillerWordsSection(speaker: speaker, durationMinutes: metrics.durationMinutes)
                     }
                 }
@@ -1656,11 +1663,14 @@ struct FillerWordsSection: View {
             info: .fillers
         ) {
             VStack(alignment: .leading, spacing: 10) {
-                Text("\(speaker.totalFillers) fillers (\(String(format: "%.1f", speaker.fillersPerMinute))/min)")
+                Text(speaker.hasCompleteFillerCoverage ? "\(speaker.totalFillers) fillers (\(String(format: "%.1f", speaker.fillersPerMinute))/min)" : (speaker.hasFillerCoverage ? "\(speaker.totalFillers) fillers in known-language text" : "Filler counts unavailable"))
                     .font(.system(size: readingMetrics.insightSecondarySize, weight: .regular, design: .default))
                     .foregroundStyle(ColorPalette.Text.dim)
                     .accessibilityIdentifier("coaching.fillers.summary.\(speaker.speakerLabel)")
                 
+                if let note = speaker.languageCoverageNote {
+                    Text(note).font(.caption).foregroundStyle(ColorPalette.Text.dim)
+                }
                 if speaker.speakerLabel != "Others" && !speaker.fillers.isEmpty {
                     VStack(alignment: .leading, spacing: 6) {
                         ForEach(speaker.fillers) { entry in
@@ -1836,7 +1846,9 @@ struct SavedTrainingContent: View {
                 text: $0.text,
                 speaker: $0.speaker,
                 isFinal: $0.isFinal,
-                timestamp: $0.timestamp
+                timestamp: $0.timestamp,
+                languageCodeRaw: $0.languageCodeRaw,
+                languageEvidenceRaw: $0.languageEvidenceRaw
             )
         }
         let duration = meeting.endTime?.timeIntervalSince(meeting.startTime) ?? 0
@@ -2273,12 +2285,13 @@ final class CoachingOverviewStore: ObservableObject {
               let duration = meeting.duration,
               duration > 5 else { return nil }
 
-        let fillers = TrainingFillerPreferences.currentFillers(for: meeting.language)
-            .joined(separator: "\u{1F}")
+        let fillers = TranscriptionLanguage.allCases.map { language in
+            language.rawValue + ":" + TrainingFillerPreferences.currentFillers(for: language.rawValue).joined(separator: "\u{1F}")
+        }.joined(separator: "\u{1D}")
         // Bump the version when TrainingMetrics, CoachingExampleExtractor or row fields
         // change meaning. The on-disk cache is also discarded on every app build.
         return [
-            "coaching-v3",
+            "coaching-v4",
             meeting.id.uuidString,
             String(meeting.startTime.timeIntervalSinceReferenceDate),
             String(endTime.timeIntervalSinceReferenceDate),
@@ -2286,6 +2299,8 @@ final class CoachingOverviewStore: ObservableObject {
             String(meeting.transcriptRevision),
             meeting.displayTitle,
             meeting.language,
+            meeting.transcriptionModeRaw ?? "",
+            meeting.segments.map { "\($0.languageCodeRaw ?? ""):\($0.languageEvidenceRaw ?? "")" }.joined(separator: ","),
             meeting.speakerNamesJSON ?? "",
             meeting.selfSpeakerIDsJSON ?? "",
             meeting.inferredEnvironmentRaw ?? "",
@@ -2434,7 +2449,9 @@ final class CoachingOverviewStore: ObservableObject {
                 text: $0.text,
                 speaker: $0.speaker,
                 isFinal: $0.isFinal,
-                timestamp: $0.timestamp
+                timestamp: $0.timestamp,
+                languageCodeRaw: $0.languageCodeRaw,
+                languageEvidenceRaw: $0.languageEvidenceRaw
             )
         }
         guard !segments.isEmpty else { return nil }
@@ -2488,7 +2505,8 @@ final class CoachingOverviewStore: ObservableObject {
             talkRatio: hasOtherSpeaker ? metrics.talkRatioYou : nil,
             longestMonologue: speaker.longestMonologueWords,
             topFiller: topFiller,
-            examples: examples
+            examples: examples,
+            fillerCoverageComplete: speaker.hasCompleteFillerCoverage
         )
     }
 }
@@ -2821,7 +2839,7 @@ struct TrainingMainView: View {
                 .padding(.leading, 2)
                 .frame(minWidth: Self.meetingColumnMinimumWidth, maxWidth: .infinity, alignment: .leading)
 
-            Text(String(format: "%.1f", row.fillers))
+            Text(row.fillerDisplay)
                 .font(.system(size: 12, weight: .semibold, design: .default))
                 .foregroundStyle(ColorPalette.Coaching.fillers)
                 .frame(width: Self.statColumnWidth, alignment: .center)
@@ -2852,7 +2870,7 @@ struct TrainingMainView: View {
                 .lineLimit(1)
                 .frame(maxWidth: .infinity, alignment: .leading)
 
-            Text(String(format: "%.1f", row.fillers))
+            Text(row.fillerDisplay)
                 .font(.system(size: MinitiDesignSystem.CoachingTypography.size(10), weight: .semibold, design: .default))
                 .foregroundStyle(ColorPalette.Coaching.fillers)
                 .frame(width: Self.statColumnWidth, alignment: .trailing)
@@ -2985,7 +3003,7 @@ struct HomeStats: Equatable {
             if let word = row.topFiller?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !word.isEmpty {
                 tally[word, default: 0] += 1
             }
-            if row.durationMinutes > 0 {
+            if row.durationMinutes > 0, row.fillerCoverageComplete != false {
                 fillerTotal += row.fillers * row.durationMinutes
                 fillerMeetings += 1
             }
@@ -3023,7 +3041,7 @@ extension TrainingRow {
     func withCurrentDateString() -> TrainingRow {
         TrainingRow(id: id, date: date, dateString: TrainingRow.formatDate(date), title: title, fillers: fillers, pace: pace,
                     clarity: clarity, questions: questions, durationMinutes: durationMinutes, talkRatio: talkRatio,
-                    longestMonologue: longestMonologue, topFiller: topFiller, examples: examples)
+                    longestMonologue: longestMonologue, topFiller: topFiller, examples: examples, fillerCoverageComplete: fillerCoverageComplete)
     }
 }
 
@@ -3041,6 +3059,9 @@ struct TrainingRow: Identifiable, Sendable, Codable {
     let longestMonologue: Int
     let topFiller: String?
     let examples: [CoachingMetric: CoachingExample]
+    var fillerCoverageComplete: Bool? = nil
+    var comparableFillers: Double? { fillerCoverageComplete == false ? nil : fillers }
+    var fillerDisplay: String { comparableFillers.map { String(format: "%.1f", $0) } ?? "—" }
 
     var coachingSnapshot: CoachingSnapshot {
         CoachingSnapshot(
@@ -3054,7 +3075,8 @@ struct TrainingRow: Identifiable, Sendable, Codable {
             talkRatio: talkRatio,
             longestMonologueWords: Double(longestMonologue),
             topFiller: topFiller,
-            examples: examples
+            examples: examples,
+            fillerCoverageComplete: fillerCoverageComplete != false
         )
     }
 
@@ -3481,19 +3503,19 @@ struct TrainingStatsOverview: View {
         if !recent.isEmpty {
             let last = recent[0]
             let avgPace = recent.map(\.pace).reduce(0, +) / Double(recent.count)
-            let avgFillers = recent.map(\.fillers).reduce(0, +) / Double(recent.count)
+            let avgFillers = average(recent.compactMap(\.comparableFillers))
             let avgClarity = recent.map(\.clarity).reduce(0, +) / Double(recent.count)
             let avgQuestions = recent.map(\.coachingSnapshot.questionsPer30Minutes).reduce(0, +) / Double(recent.count)
             let avgTalkRatio = average(recent.compactMap(\.talkRatio))
             let avgLongestMonologue = Double(recent.map(\.longestMonologue).reduce(0, +)) / Double(recent.count)
 
             let allPace = sorted.isEmpty ? 0 : sorted.map(\.pace).reduce(0, +) / Double(sorted.count)
-            let allFillers = sorted.isEmpty ? 0 : sorted.map(\.fillers).reduce(0, +) / Double(sorted.count)
+            let allFillers = average(sorted.compactMap(\.comparableFillers))
             let allClarity = sorted.isEmpty ? 0 : sorted.map(\.clarity).reduce(0, +) / Double(sorted.count)
             let allQuestions = sorted.isEmpty ? 0 : sorted.map(\.coachingSnapshot.questionsPer30Minutes).reduce(0, +) / Double(sorted.count)
             let allTalkRatio = average(sorted.compactMap(\.talkRatio))
             let allLongestMonologue = sorted.isEmpty ? 0 : Double(sorted.map(\.longestMonologue).reduce(0, +)) / Double(sorted.count)
-            let fillersChart = Self.chartPoints(from: sorted) { $0.fillers }
+            let fillersChart = Self.chartPoints(from: sorted) { $0.comparableFillers }
             let paceChart = Self.chartPoints(from: sorted) { $0.pace }
             let clarityChart = Self.chartPoints(from: sorted) { $0.clarity }
             let questionsChart = Self.chartPoints(from: sorted) { $0.coachingSnapshot.questionsPer30Minutes }
@@ -3509,12 +3531,12 @@ struct TrainingStatsOverview: View {
                     VStack(spacing: 0) {
                     TrainingStatRow(
                         label: "fillers",
-                        allValue: String(format: "%.1f", allFillers),
-                        avgValue: String(format: "%.1f", avgFillers),
-                        lastValue: String(format: "%.1f", last.fillers),
+                        allValue: allFillers.map { String(format: "%.1f", $0) } ?? "—",
+                        avgValue: avgFillers.map { String(format: "%.1f", $0) } ?? "—",
+                        lastValue: last.fillerDisplay,
                         unit: "/ min",
-                        trend: trend(last: last.fillers, avg: avgFillers),
-                        comparisonTone: CoachingAdvisor.comparisonTone(for: .fillers, latest: last.fillers, baseline: avgFillers),
+                        trend: trend(last: last.comparableFillers, avg: avgFillers),
+                        comparisonTone: CoachingAdvisor.comparisonTone(for: .fillers, latest: last.comparableFillers, baseline: avgFillers),
                         color: ColorPalette.Coaching.fillers,
                         info: .fillers
                     )

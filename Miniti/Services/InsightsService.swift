@@ -243,6 +243,16 @@ struct TrainingMetrics: Sendable {
         let longestMonologueWords: Int
         let questionsAsked: Int
         let avgWordsPerTurn: Double
+        var excludedLanguageSegments: Int = 0
+        var legacyLanguageSegments: Int = 0
+        var hasFillerCoverage: Bool { segmentCount > excludedLanguageSegments }
+        var hasCompleteFillerCoverage: Bool { excludedLanguageSegments == 0 }
+        var languageCoverageNote: String? {
+            if !hasFillerCoverage { return "Filler counts unavailable: language could not be determined." }
+            if excludedLanguageSegments > 0 { return "Partial filler counts: \(excludedLanguageSegments) mixed or unknown-language segments excluded." }
+            if legacyLanguageSegments > 0 { return "Language coverage uses the saved meeting language for older text." }
+            return nil
+        }
     }
 
     struct SpeakerPresentation: Identifiable, Sendable {
@@ -262,6 +272,8 @@ struct TrainingMetrics: Sendable {
         let speaker: Int
         let isFinal: Bool
         let timestamp: TimeInterval
+        var languageCodeRaw: String? = nil
+        var languageEvidenceRaw: String? = nil
     }
     
     static func compute(from segments: [Segment], duration: TimeInterval, language: String = "en", names: [String: String]? = nil, selfIDs: Set<Int>? = nil) -> TrainingMetrics {
@@ -287,11 +299,8 @@ struct TrainingMetrics: Sendable {
             ? (reportedDurationSeconds > 0 ? min(reportedDurationSeconds, lastSpokenTimestamp) : lastSpokenTimestamp)
             : reportedDurationSeconds
         let durationMinutes = max(effectiveDurationSeconds / 60.0, 0.01)
-        let configuredFillersWithTokens: [(tokens: [String], label: String)] = TrainingFillerPreferences.currentFillers(for: language)
-            .map { phrase in
-                (tokens: tokenize(phrase), label: phrase)
-            }
-            .filter { !$0.tokens.isEmpty }
+        var fillerLexicons: [String: [(tokens: [String], label: String)]] = [:]
+
 
         // Group speakers: all self-IDs collapse into one virtual "self" bucket so split
         // diarization (one person showing up as two speaker IDs) produces unified stats.
@@ -330,6 +339,8 @@ struct TrainingMetrics: Sendable {
             var wordCount = 0
             var fillerMap: [String: Int] = [:]
             var questionsAsked = 0
+            var excludedLanguageSegments = 0
+            var legacyLanguageSegments = 0
 
             for seg in speakerSegments {
                 let tokens = tokenize(seg.text)
@@ -337,6 +348,17 @@ struct TrainingMetrics: Sendable {
 
                 questionsAsked += seg.text.filter { $0 == "?" }.count
 
+                let evidence = SegmentLanguage(code: seg.languageCodeRaw, evidence: seg.languageEvidenceRaw)
+                guard let metricLanguage = evidence.metricLanguage(legacyLanguage: language) else {
+                    excludedLanguageSegments += 1
+                    continue
+                }
+                if evidence.code == nil && evidence.evidence == nil { legacyLanguageSegments += 1 }
+                if fillerLexicons[metricLanguage] == nil {
+                    fillerLexicons[metricLanguage] = TrainingFillerPreferences.currentFillers(for: metricLanguage)
+                        .map { (tokens: tokenize($0), label: $0) }.filter { !$0.tokens.isEmpty }
+                }
+                let configuredFillersWithTokens = fillerLexicons[metricLanguage] ?? []
                 // Longest-match, non-overlapping across every configured phrase (P0.8).
                 let counts = countFillerOccurrences(of: configuredFillersWithTokens.map(\.tokens), in: tokens)
                 for (entry, count) in zip(configuredFillersWithTokens, counts) where count > 0 {
@@ -371,7 +393,8 @@ struct TrainingMetrics: Sendable {
                 wordsPerMinute: Double(wordCount) / durationMinutes,
                 longestMonologueWords: longestMonologue,
                 questionsAsked: questionsAsked,
-                avgWordsPerTurn: speakerSegments.isEmpty ? 0 : Double(wordCount) / Double(speakerSegments.count)
+                avgWordsPerTurn: speakerSegments.isEmpty ? 0 : Double(wordCount) / Double(speakerSegments.count),
+                excludedLanguageSegments: excludedLanguageSegments, legacyLanguageSegments: legacyLanguageSegments
             ))
         }
         
@@ -477,7 +500,9 @@ struct TrainingMetrics: Sendable {
             wordsPerMinute: Double(wordCount) / safeDuration,
             longestMonologueWords: stats.map(\.longestMonologueWords).max() ?? 0,
             questionsAsked: stats.reduce(0) { $0 + $1.questionsAsked },
-            avgWordsPerTurn: segmentCount > 0 ? Double(wordCount) / Double(segmentCount) : 0
+            avgWordsPerTurn: segmentCount > 0 ? Double(wordCount) / Double(segmentCount) : 0,
+            excludedLanguageSegments: stats.reduce(0) { $0 + $1.excludedLanguageSegments },
+            legacyLanguageSegments: stats.reduce(0) { $0 + $1.legacyLanguageSegments }
         )
     }
     
@@ -569,6 +594,7 @@ struct CoachingSnapshot: Sendable {
     let longestMonologueWords: Double
     let topFiller: String?
     let examples: [CoachingMetric: CoachingExample]
+    var fillerCoverageComplete: Bool = true
 }
 
 enum CoachingMetric: String, CaseIterable, Hashable, Sendable, Codable {
@@ -735,7 +761,7 @@ enum CoachingAdvisor {
 
     private static func value(for metric: CoachingMetric, snapshot: CoachingSnapshot) -> Double? {
         switch metric {
-        case .fillers: return snapshot.fillersPerMinute
+        case .fillers: return snapshot.fillerCoverageComplete ? snapshot.fillersPerMinute : nil
         case .pace: return snapshot.wordsPerMinute
         case .clarity: return snapshot.avgWordsPerTurn
         case .questions: return snapshot.questionsPer30Minutes

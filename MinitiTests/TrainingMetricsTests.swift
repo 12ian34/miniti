@@ -7,6 +7,39 @@ import XCTest
 
 final class TrainingMetricsTests: XCTestCase {
 
+    func testUtteranceLanguageKeepsFixedAndDetectedFillersButExcludesUnknownAndMixed() throws {
+        let segments: [TrainingMetrics.Segment] = [
+            .init(text: "um first", speaker: 0, isFinal: true, timestamp: 10, languageCodeRaw: "en", languageEvidenceRaw: "fixed"),
+            .init(text: "um second", speaker: 0, isFinal: true, timestamp: 20, languageCodeRaw: "en", languageEvidenceRaw: "detected"),
+            .init(text: "um unknown", speaker: 0, isFinal: true, timestamp: 30, languageEvidenceRaw: "unknown"),
+            .init(text: "um смешанный", speaker: 0, isFinal: true, timestamp: 40, languageEvidenceRaw: "mixed"),
+            .init(text: "um unsupported", speaker: 0, isFinal: true, timestamp: 50, languageCodeRaw: "xx", languageEvidenceRaw: "detected")
+        ]
+        let stats = try XCTUnwrap(TrainingMetrics.compute(from: segments, duration: 60, language: "ru").speakers.first)
+        XCTAssertEqual(stats.totalFillers, 2)
+        XCTAssertEqual(stats.wordCount, 10)
+        XCTAssertEqual(stats.segmentCount, 5)
+        XCTAssertEqual(stats.excludedLanguageSegments, 3)
+        XCTAssertFalse(stats.hasCompleteFillerCoverage)
+        XCTAssertTrue(stats.hasFillerCoverage)
+        XCTAssertNotNil(stats.languageCoverageNote)
+        let unknown = TrainingMetrics.compute(from: Array(segments.suffix(3)), duration: 60)
+        XCTAssertFalse(try XCTUnwrap(unknown.speakers.first).hasFillerCoverage)
+        let legacy = TrainingMetrics.compute(from: [.init(text: "um legacy", speaker: 0, isFinal: true, timestamp: 10)], duration: 60)
+        XCTAssertEqual(legacy.speakers.first?.totalFillers, 1)
+        XCTAssertEqual(legacy.speakers.first?.legacyLanguageSegments, 1)
+    }
+
+    func testLanguageEvidenceIsTolerantAndRequiresAgreement() {
+        XCTAssertEqual(SegmentLanguage.resolve(connectionLanguage: "ru", wordLanguages: ["en"]), .init(code: "ru", evidence: "fixed"))
+        XCTAssertEqual(SegmentLanguage.resolve(connectionLanguage: "multi", wordLanguages: ["ru", "ru"]), .init(code: "ru", evidence: "detected"))
+        XCTAssertEqual(SegmentLanguage.resolve(connectionLanguage: "multi", wordLanguages: ["ru", "en"]), .init(code: nil, evidence: "mixed"))
+        for tags: [String?] in [[], [nil], ["xx"], ["ru", nil]] {
+            XCTAssertEqual(SegmentLanguage.resolve(connectionLanguage: "multi", wordLanguages: tags).evidence, "unknown")
+        }
+        XCTAssertNil(SegmentLanguage(code: "en", evidence: "future").metricLanguage(legacyLanguage: "en"))
+    }
+
     // MARK: - tokenize
 
     func testTokenizeSimple() {

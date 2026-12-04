@@ -39,6 +39,8 @@ final class Meeting {
     
     var managedSessionId: String?
     var language: String = "en"
+    /// Nil/unknown resumes as fixed; summary language remains concrete.
+    var transcriptionModeRaw: String?
     
     var folderID: UUID?
     var folderManual: Bool?
@@ -778,7 +780,9 @@ final class Meeting {
         guard duration > 0 else { return "" }
 
         let segments = self.segments.map {
-            TrainingMetrics.Segment(text: $0.text, speaker: $0.speaker, isFinal: $0.isFinal, timestamp: $0.timestamp)
+            TrainingMetrics.Segment(text: $0.text, speaker: $0.speaker, isFinal: $0.isFinal, timestamp: $0.timestamp,
+                languageCodeRaw: $0.languageCodeRaw,
+                languageEvidenceRaw: $0.languageEvidenceRaw)
         }
         let metrics = TrainingMetrics.compute(
             from: segments,
@@ -801,7 +805,10 @@ final class Meeting {
         for speaker in metrics.speakers {
             md += "### \(speaker.speakerLabel)\n"
             md += "- Pace: \(Int(speaker.wordsPerMinute)) wpm\n"
-            md += "- Fillers: \(String(format: "%.1f", speaker.fillersPerMinute))/min"
+            md += speaker.hasCompleteFillerCoverage
+                ? "- Fillers: \(String(format: "%.1f", speaker.fillersPerMinute))/min"
+                : "- Fillers: unavailable per minute"
+            if let note = speaker.languageCoverageNote { md += " (\(note))" }
             if !speaker.fillers.isEmpty {
                 let top = speaker.fillers.prefix(5).map { "\($0.word): \($0.count)" }.joined(separator: ", ")
                 md += " (\(top))"
@@ -910,6 +917,35 @@ struct MeetingAttendee: Codable, Identifiable, Sendable {
     let isSelf: Bool
 }
 
+/// Optional utterance evidence. Missing fields are legacy; explicit unknown/mixed
+/// must never silently select the English filler lexicon.
+nonisolated struct SegmentLanguage: Equatable, Sendable {
+    var code: String?
+    var evidence: String?
+
+    static func resolve(connectionLanguage: String, wordLanguages: [String?]) -> Self {
+        if connectionLanguage != "multi" {
+            return .init(code: TranscriptionLanguage(rawValue: connectionLanguage)?.rawValue, evidence: "fixed")
+        }
+        guard !wordLanguages.isEmpty else { return .init(code: nil, evidence: "unknown") }
+        let codes = wordLanguages.map { tag -> String? in
+            guard let tag else { return nil }
+            return TranscriptionLanguage(rawValue: tag.lowercased())?.rawValue
+        }
+        let known = Set(codes.compactMap { $0 })
+        if known.count > 1 { return .init(code: nil, evidence: "mixed") }
+        guard codes.allSatisfy({ $0 != nil }), let code = known.first else { return .init(code: nil, evidence: "unknown") }
+        return .init(code: code, evidence: "detected")
+    }
+
+    func metricLanguage(legacyLanguage: String) -> String? {
+        if code == nil, evidence == nil { return legacyLanguage }
+        guard evidence == "fixed" || evidence == "detected", let code,
+              TranscriptionLanguage(rawValue: code) != nil else { return nil }
+        return code
+    }
+}
+
 @Model
 final class TranscriptSegment {
     var id: UUID
@@ -922,6 +958,8 @@ final class TranscriptSegment {
     /// existing stores lightweight-migrate; nil (all legacy segments) falls back to the
     /// reserved mic ID range where source matters.
     var sourceRaw: String?
+    var languageCodeRaw: String?
+    var languageEvidenceRaw: String?
 
     init(
         id: UUID = UUID(),
@@ -930,7 +968,9 @@ final class TranscriptSegment {
         timestamp: TimeInterval,
         isFinal: Bool = false,
         confidence: Double = 1.0,
-        sourceRaw: String? = nil
+        sourceRaw: String? = nil,
+        languageCodeRaw: String? = nil,
+        languageEvidenceRaw: String? = nil
     ) {
         self.id = id
         self.text = text
@@ -939,6 +979,8 @@ final class TranscriptSegment {
         self.isFinal = isFinal
         self.confidence = confidence
         self.sourceRaw = sourceRaw
+        self.languageCodeRaw = languageCodeRaw
+        self.languageEvidenceRaw = languageEvidenceRaw
     }
 
     var source: TranscriptSource? {
@@ -987,6 +1029,8 @@ struct TranscriptSegmentSnapshot: Equatable {
     let isFinal: Bool
     let confidence: Double
     var sourceRaw: String? = nil
+    var languageCodeRaw: String? = nil
+    var languageEvidenceRaw: String? = nil
 }
 
 // MARK: - Meeting Search

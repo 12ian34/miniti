@@ -44,16 +44,18 @@ final class MinitiAPIServiceTransportTests: XCTestCase {
         StubURLProtocol.handler = { request in
             (200, request.url?.path.hasSuffix("/session/end") == true ? finishData : startData)
         }
-        let start = try await api.requestSession(deviceId: deviceID, model: "nova-3", recordingID: recording)
+        let start = try await api.requestSession(deviceId: deviceID, model: "nova-3", language: "multi", recordingID: recording)
         XCTAssertEqual(start.accountingVersion, 2)
         XCTAssertNotNil(start.sessionStartedAt)
-        let renewed = try await api.requestSession(deviceId: deviceID, model: "nova-3", recordingID: recording, renewalSessionID: start.sessionId)
+        let renewed = try await api.requestSession(deviceId: deviceID, model: "nova-3", language: "ru", recordingID: recording, renewalSessionID: start.sessionId)
         XCTAssertEqual(renewed.sessionId, start.sessionId)
         let finish = try await api.endSession(deviceId: deviceID, sessionId: start.sessionId, durationMinutes: 74, recordingID: recording, durationMS: 4_440_000)
         XCTAssertEqual(finish.minutesUsed, 74)
         for (request, key) in zip(StubURLProtocol.requests, ["start", "renew", "finish"]) {
-            let body = try XCTUnwrap(JSONSerialization.jsonObject(with: TestSupport.bodyData(of: request)) as? NSDictionary)
-            XCTAssertEqual(body, fixture[key] as? NSDictionary)
+            var body = try XCTUnwrap(JSONSerialization.jsonObject(with: TestSupport.bodyData(of: request)) as? [String: Any])
+            if key != "finish" { XCTAssertEqual(body["language"] as? String, key == "start" ? "multi" : "ru") }
+            body.removeValue(forKey: "language") // Additive 3.12 reporting metadata; accounting fixture stays unchanged.
+            XCTAssertEqual(body as NSDictionary, fixture[key] as? NSDictionary)
         }
     }
 

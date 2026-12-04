@@ -947,7 +947,9 @@ struct TranscriptTrimView: View {
                 text: $0.text,
                 isFinal: $0.isFinal,
                 confidence: $0.confidence,
-                sourceRaw: $0.sourceRaw
+                sourceRaw: $0.sourceRaw,
+                languageCodeRaw: $0.languageCodeRaw,
+                languageEvidenceRaw: $0.languageEvidenceRaw
             )
         }
     }

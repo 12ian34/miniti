@@ -20,6 +20,56 @@ final class MeetingSyncDocumentTests: XCTestCase {
         context = ModelContext(container)
     }
 
+    func testOptionalLanguageEvidenceRoundTripsWithoutChangingTextOrSummaryLanguage() throws {
+        let original = sampleMeeting()
+        original.language = "en"
+        original.transcriptionModeRaw = "automatic"
+        original.segments[0].languageCodeRaw = "ru"
+        original.segments[0].languageEvidenceRaw = "detected"
+        original.segments[1].languageEvidenceRaw = "mixed"
+        let document = MeetingSyncDocument.encode(original, segments: original.segments)
+        let decoded = try XCTUnwrap(MeetingSyncDocument.decode(document))
+        let copy = MeetingSyncDocument.makeMeeting(decoded, in: context)
+        XCTAssertEqual(copy.language, "en")
+        XCTAssertEqual(copy.transcriptionModeRaw, "automatic")
+        XCTAssertEqual(copy.segments.first { $0.id == original.segments[0].id }?.languageCodeRaw, "ru")
+        XCTAssertEqual(copy.segments.first { $0.id == original.segments[1].id }?.languageEvidenceRaw, "mixed")
+        XCTAssertEqual(copy.fullTranscript, original.fullTranscript)
+        var oldEdit = document
+        oldEdit.removeValue(forKey: "transcription_mode")
+        oldEdit["segments"] = (document["segments"] as! [[String: Any]]).map { segment in
+            var segment = segment; segment.removeValue(forKey: "language_code"); segment.removeValue(forKey: "language_evidence"); return segment
+        }
+        MeetingSyncDocument.apply(try XCTUnwrap(MeetingSyncDocument.decode(oldEdit)), to: copy, in: context, replaceSegments: true)
+        XCTAssertNil(copy.transcriptionModeRaw)
+        XCTAssertTrue(copy.segments.allSatisfy { $0.languageCodeRaw == nil && $0.languageEvidenceRaw == nil })
+        XCTAssertEqual(copy.language, "en")
+        XCTAssertEqual(copy.fullTranscript, original.fullTranscript)
+    }
+
+    func testFixedEvidenceCompactsAtSyncCapWhileMixedEvidenceIsPreserved() throws {
+        let meeting = sampleMeeting()
+        let segments = (0..<1200).map { index in
+            TranscriptSegment(text: String(repeating: "word ", count: 280), speaker: 0, timestamp: Double(index * 5), isFinal: true, languageCodeRaw: "fr", languageEvidenceRaw: "fixed")
+        }
+        func bytes(_ doc: [String: Any]) throws -> Int { try JSONSerialization.data(withJSONObject: doc).count }
+        let compact = MeetingSyncDocument.encode(meeting, segments: segments)
+        XCTAssertLessThan(try bytes(compact), 2_000_000)
+        XCTAssertNil((compact["segments"] as? [[String: Any]])?.first?["language_evidence"])
+        meeting.transcriptionModeRaw = "automatic"
+        segments[0].languageCodeRaw = nil; segments[0].languageEvidenceRaw = "mixed"
+        let explicit = MeetingSyncDocument.encode(meeting, segments: segments)
+        XCTAssertEqual((explicit["segments"] as? [[String: Any]])?.first?["language_evidence"] as? String, "mixed")
+        XCTAssertGreaterThan(try bytes(explicit), try bytes(compact))
+        XCTAssertLessThan(try bytes(explicit), 2_000_000)
+        meeting.notes = String(repeating: "x", count: 2_000_000 - (try bytes(compact)) - 20)
+        meeting.transcriptionModeRaw = nil
+        segments[0].languageCodeRaw = "fr"; segments[0].languageEvidenceRaw = "fixed"
+        XCTAssertLessThan(try bytes(MeetingSyncDocument.encode(meeting, segments: segments)), 2_000_000)
+        meeting.transcriptionModeRaw = "automatic"
+        XCTAssertGreaterThan(try bytes(MeetingSyncDocument.encode(meeting, segments: segments)), 2_000_000, "Do not discard mixed/switch evidence to evade the existing 413 path")
+    }
+
     func testMarkdownIdentityTracksTemplateAndSpeakerContextButNotAccounting() {
         let meeting = sampleMeeting()
         let initial = MeetingSyncDocument.markdownFingerprint(of: meeting)

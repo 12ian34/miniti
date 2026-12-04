@@ -1765,6 +1765,42 @@ extension MeetingJourneyTests {
 
 
 extension MeetingJourneyTests {
+    func testAutomaticKeepsConcreteSummaryLanguageAndOldManagedBackendDisablesIt() {
+        let state = makeState()
+        state.appModeRaw = AppMode.managed.rawValue
+        state.meetingLanguage = "en"
+        state.requestTranscriptionLanguage("multi")
+        XCTAssertFalse(state.automaticTranscription)
+        state.appModeRaw = AppMode.byok.rawValue
+        state.onDeviceTranscriptionEnabled = false
+        state.requestTranscriptionLanguage("multi")
+        XCTAssertTrue(state.automaticTranscription)
+        XCTAssertEqual(state.transcriptionLanguageSelection, "multi")
+        XCTAssertEqual(state.meetingLanguage, "en")
+        state.requestTranscriptionLanguage("ru")
+        XCTAssertFalse(state.automaticTranscription)
+        XCTAssertEqual(state.meetingLanguage, "ru")
+    }
+
+    func testAutomaticStartPersistsModeAndConcreteLanguage() async throws {
+        let state = makeState()
+        state.appModeRaw = AppMode.byok.rawValue
+        state.deepgramApiKey = "synthetic"
+        state.onDeviceTranscriptionEnabled = false
+        state.meetingLanguage = "en"
+        state.requestTranscriptionLanguage("multi")
+        let service = try XCTUnwrap(state.deepgramService)
+        var url: URL?
+        service.socketStarter = { url = $0.originalRequest?.url }
+        XCTAssertTrue(state.startNewMeeting())
+        try await TestSupport.waitUntil { url != nil }
+        XCTAssertEqual(URLComponents(url: try XCTUnwrap(url), resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "language" }?.value, "multi")
+        XCTAssertEqual(state.currentMeeting?.transcriptionModeRaw, "automatic")
+        XCTAssertEqual(state.currentMeeting?.language, "en")
+        state.stopRecording()
+        try await TestSupport.waitUntil { !state.isFinalizingMeeting }
+    }
+
     func testLanguageChangeCommitsAfterConnectAndPreservesMeetingAndCaptureClock() async throws {
         let state = makeState()
         state.appModeRaw = AppMode.byok.rawValue

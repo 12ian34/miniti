@@ -17,18 +17,24 @@ struct TranscriptionLanguageControl: View {
     var body: some View {
         VStack(alignment: .leading, spacing: MinitiDesignSystem.Spacing.compact) {
             Menu {
+                Button { appState.requestTranscriptionLanguage("multi") } label: {
+                    if appState.automaticTranscription { Label("automatic", systemImage: "checkmark") }
+                    else { Text("automatic") }
+                }
+                .disabled(!appState.canUseAutomaticTranscription)
+                Divider()
                 ForEach(TranscriptionLanguage.allCases, id: \.self) { language in
                     Button {
                         appState.requestTranscriptionLanguage(language.rawValue)
                     } label: {
-                        if language == selected { Label(language.displayName, systemImage: "checkmark") }
+                        if !appState.automaticTranscription && language == selected { Label(language.displayName, systemImage: "checkmark") }
                         else { Text(language.displayName) }
                     }
                 }
             } label: {
                 MinitiControlLabel(role: .secondary) {
                     HStack(spacing: MinitiDesignSystem.Spacing.compact) {
-                        Text(compact ? selected.rawValue.uppercased() : selected.displayName)
+                        Text(appState.automaticTranscription ? (compact ? "AUTO" : "automatic") : (compact ? selected.rawValue.uppercased() : selected.displayName))
                         Image(systemName: "chevron.down")
                     }
                 }
@@ -36,8 +42,13 @@ struct TranscriptionLanguageControl: View {
             .buttonStyle(.plain)
             .disabled(!appState.canChangeTranscriptionLanguage)
             .accessibilityLabel("Transcription language")
-            .accessibilityValue(selected.englishName)
-            .help("Change transcription and future summary language. Existing text is kept. On-device languages may need a model download.")
+            .accessibilityValue(appState.automaticTranscription ? "Automatic; summaries in \(selected.englishName)" : selected.englishName)
+            .help("Automatic recognizes supported call languages and keeps summaries in \(selected.englishName). A named language changes future summaries too. Automatic requires supported cloud transcription; on-device Automatic is not yet available.")
+            if appState.isRecording && appState.languageTroubleSuggested {
+                Text("Having trouble transcribing? Check the language.")
+                    .font(.caption).foregroundStyle(ColorPalette.Text.secondary)
+                Button("Dismiss", action: appState.dismissLanguageTrouble).font(.caption)
+            }
             if let status = appState.languageChangeStatus {
                 Text(status).font(.caption).foregroundStyle(ColorPalette.Text.secondary)
                 if appState.canCancelLanguageChange {

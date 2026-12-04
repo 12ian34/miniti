@@ -8,6 +8,46 @@ import AVFoundation
 
 final class DeepgramParsingTests: XCTestCase {
 
+    func testAutomaticWordTagsAreOptionalAndNeverDiscardText() throws {
+        for (tags, evidence, code) in [(["ru", "ru"], "detected", "ru"), (["ru", "en"], "mixed", ""), (["xx", "ru"], "unknown", ""), (["", ""], "unknown", "")] {
+            var words: [[String: Any]] = []
+            for (index, tag) in tags.enumerated() {
+                var word: [String: Any] = ["word": "слово", "start": Double(index), "end": Double(index) + 0.5, "confidence": 0.9, "speaker": 0]
+                if !tag.isEmpty { word["language"] = tag }
+                words.append(word)
+            }
+            let json: [String: Any] = ["type": "Results", "is_final": true, "speech_final": true,
+                "channel": ["alternatives": [["transcript": "слово слово", "confidence": 0.9, "words": words]]]]
+            let text = String(data: try JSONSerialization.data(withJSONObject: json), encoding: .utf8)!
+            let result = DeepgramService.processTranscriptJSONForTesting(text, segmentationState: .init(), connectionLanguage: "multi")
+            guard case .transcript(let parsed) = result else { return XCTFail("text must survive optional tags") }
+            XCTAssertEqual(parsed.update.text, "слово слово")
+            XCTAssertEqual(parsed.update.languageEvidenceRaw, evidence)
+            XCTAssertEqual(parsed.update.languageCodeRaw ?? "", code)
+            XCTAssertEqual(parsed.segments.first?.languageEvidenceRaw, evidence)
+        }
+    }
+
+    func testLanguageTroubleRequiresSustainedSameSourceFinalSpeechAndHonorsDismissal() {
+        var evidence = LanguageTroubleEvidence()
+        func observe(_ text: String = "words", _ confidence: Double = 0.4, _ time: Double, source: String = "microphone", generation: UInt64 = 1, automatic: Bool = false) -> Bool {
+            evidence.observe(text: text, confidence: confidence, time: time, generation: generation, source: source, automatic: automatic)
+        }
+        XCTAssertFalse(observe("", 0, 0))
+        XCTAssertFalse(observe("words", 0.4, 1))
+        XCTAssertFalse(observe("words", 0.4, 6, source: "system"))
+        XCTAssertFalse(observe("words", 0.4, 8))
+        XCTAssertTrue(observe("words", 0.4, 12))
+        evidence.resetEvidence()
+        XCTAssertFalse(observe("words", 0.4, 15))
+        XCTAssertFalse(observe("words", 0.4, 20))
+        XCTAssertFalse(observe("words", 0.4, 26), "cooldown survives manual change")
+        XCTAssertFalse(observe("words", 0.4, 30, generation: 2))
+        XCTAssertFalse(observe("words", 0.4, 80, automatic: true))
+        evidence.dismissed = true
+        for time in [90.0, 95, 101] { XCTAssertFalse(observe("words", 0.4, time)) }
+    }
+
     func testMicrophoneTimestampNoiseRetainsConverterHistory() throws {
         let output = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true))
         for (rate, frames) in [(48000.0, 4800), (44100.0, 4410), (48000.0, 4096)] {
