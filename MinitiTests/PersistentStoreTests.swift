@@ -142,6 +142,28 @@ final class PersistentStoreTests: XCTestCase {
     }
 
     @MainActor
+    func testCheckpointDoesNotCacheAnInterveningWrite() async throws {
+        let container = try ModelContainer(for: Meeting.self, TranscriptSegment.self,
+            configurations: ModelConfiguration(url: storeURL))
+        container.mainContext.autosaveEnabled = false
+        let state = AppState(); state.modelContext = container.mainContext
+        let meeting = Meeting(title: "intervening write")
+        state.currentMeeting = meeting
+        state.liveSegments = [.init(id: UUID(), text: "live truth", speaker: 0, timestamp: 1, isFinal: true)]
+        let initial = await state.saveCurrentMeetingAndWait(); XCTAssertTrue(initial)
+        for saveDuringPlan in [true, false] {
+            state.checkpointPlanTestHook = {
+                meeting.segments[0].text = "intervening change"
+                if saveDuringPlan { try? container.mainContext.save() }
+            }
+            let raced = await state.saveCurrentMeetingAndWait(); XCTAssertTrue(raced)
+            state.checkpointPlanTestHook = nil
+            let repaired = await state.saveCurrentMeetingAndWait(); XCTAssertTrue(repaired)
+            XCTAssertEqual(meeting.segments.first?.text, "live truth")
+        }
+    }
+
+    @MainActor
     func testCheckpointFailureHandoffAndDeletionReopenActualDisk() async throws {
         let container = try ModelContainer(for: Meeting.self, TranscriptSegment.self,
             configurations: ModelConfiguration(url: storeURL))

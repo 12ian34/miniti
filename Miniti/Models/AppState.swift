@@ -2318,6 +2318,9 @@ final class AppState: ObservableObject {
     private var checkpointSnapshot: (model: ObjectIdentifier, revision: Int, updatedAt: Date?, values: [PersistedSegmentSnapshot])?
     private weak var checkpointObservedContext: ModelContext?
     private var checkpointSaveObserver: AnyCancellable?
+    private var checkpointSaveGeneration: UInt64 = 0
+    /// Deterministic held-diff boundary for persistence regression tests.
+    var checkpointPlanTestHook: (() async -> Void)?
 
     /// Meetings the user discarded or deleted from history. Async work that was already in flight
     /// must never write one back.
@@ -9136,18 +9139,24 @@ final class AppState: ObservableObject {
                 .sink { [weak self] _ in
                     // This is the UI-owned context; save notifications arrive synchronously
                     // on its main actor, including saves made outside this queue.
-                    MainActor.assumeIsolated { self?.checkpointSnapshot = nil }
+                    MainActor.assumeIsolated {
+                        self?.checkpointSnapshot = nil
+                        self?.checkpointSaveGeneration &+= 1
+                    }
                 }
         }
         let hasUnsavedChanges = modelContext.hasChanges
         let existingSnapshots: [PersistedSegmentSnapshot]
+        let usedCheckpointSnapshot: Bool
         if let cached = checkpointSnapshot, !hasUnsavedChanges,
            cached.model == ObjectIdentifier(payload.meeting),
            cached.revision == payload.meeting.transcriptRevision,
            cached.updatedAt == payload.meeting.updatedAt,
            cached.values.count == payload.meeting.segments.count {
             existingSnapshots = cached.values
+            usedCheckpointSnapshot = true
         } else {
+            usedCheckpointSnapshot = false
             existingSnapshots = payload.meeting.segments.map {
                 PersistedSegmentSnapshot(id: $0.id, text: $0.text, speaker: $0.speaker,
                     timestamp: $0.timestamp, sourceRaw: $0.sourceRaw,
@@ -9157,6 +9166,9 @@ final class AppState: ObservableObject {
         // Until the commit succeeds, pending context mutations are not a durable baseline.
         checkpointSnapshot = nil
         let finalSegmentSnapshots = payload.finalSegments
+        let saveGenerationBeforePlan = checkpointSaveGeneration
+        let revisionBeforePlan = payload.meeting.transcriptRevision
+        let updatedAtBeforePlan = payload.meeting.updatedAt
 
         let planSignpostID = OSSignpostID(log: appStatePerformanceLog)
         os_signpost(
@@ -9164,10 +9176,12 @@ final class AppState: ObservableObject {
             log: appStatePerformanceLog,
             name: "MeetingSavePlan",
             signpostID: planSignpostID,
-            "desired=%{public}d existing=%{public}d",
+            "desired=%{public}d existing=%{public}d cache_hit=%{public}d",
             finalSegmentSnapshots.count,
-            existingSnapshots.count
+            existingSnapshots.count,
+            usedCheckpointSnapshot ? 1 : 0
         )
+        await checkpointPlanTestHook?()
         let syncPlan = await Task.detached(priority: .utility) {
             Self.buildSegmentSyncPlan(
                 finalSegments: finalSegmentSnapshots,
@@ -9192,6 +9206,13 @@ final class AppState: ObservableObject {
             return isMeetingDeleted(meetingID)
         }
 
+        // An intervening write can make the inherited plan stale. Do not make
+        // that race sticky by claiming its desired values are the committed store.
+        let canCacheCommit = !hasUnsavedChanges && !modelContext.hasChanges
+            && checkpointSaveGeneration == saveGenerationBeforePlan
+            && self.modelContext === modelContext
+            && payload.meeting.transcriptRevision == revisionBeforePlan
+            && payload.meeting.updatedAt == updatedAtBeforePlan
         let applySignpostID = OSSignpostID(log: appStatePerformanceLog)
         os_signpost(
             .begin,
@@ -9255,10 +9276,12 @@ final class AppState: ObservableObject {
         let didSave: Bool
         do {
             try persistenceSaveHandler(modelContext)
-            checkpointSnapshot = (ObjectIdentifier(payload.meeting), payload.meeting.transcriptRevision, payload.meeting.updatedAt,
-                finalSegmentSnapshots.map { PersistedSegmentSnapshot(id: $0.id, text: $0.text, speaker: $0.speaker,
-                    timestamp: $0.timestamp, sourceRaw: $0.sourceRaw,
-                    languageCodeRaw: $0.languageCodeRaw, languageEvidenceRaw: $0.languageEvidenceRaw) })
+            if canCacheCommit {
+                checkpointSnapshot = (ObjectIdentifier(payload.meeting), payload.meeting.transcriptRevision, payload.meeting.updatedAt,
+                    finalSegmentSnapshots.map { PersistedSegmentSnapshot(id: $0.id, text: $0.text, speaker: $0.speaker,
+                        timestamp: $0.timestamp, sourceRaw: $0.sourceRaw,
+                        languageCodeRaw: $0.languageCodeRaw, languageEvidenceRaw: $0.languageEvidenceRaw) })
+            }
             didSave = true
             clearPersistenceIssue(for: .liveTranscript)
             // F6: the first finished meeting on this installation makes the Home card eligible.
