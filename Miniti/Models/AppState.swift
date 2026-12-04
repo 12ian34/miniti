@@ -17,6 +17,8 @@ import SystemConfiguration
 
 /// Low-frequency setup presentation and permission evidence. Kept separate from
 /// AppState so hiding a task cannot invalidate the meeting history during animation.
+enum HomeMainContent: String { case setup, stats, calendar, none }
+
 @MainActor
 final class HomeSetupState: ObservableObject {
     @AppStorage("homeSetup.hidden.v1") var hidden = false
@@ -27,6 +29,22 @@ final class HomeSetupState: ObservableObject {
     @AppStorage("homeSetup.foldersReviewed.v1") var foldersReviewed = false
     /// Mac Home stats panel, hidden from Home and restored in Settings, General.
     @AppStorage("home.statsHidden.v1") var statsHidden = false
+    @AppStorage("home.mainContent.v1") var mainContentRaw = ""
+    var mainContent: HomeMainContent {
+        get {
+            if let selected = HomeMainContent(rawValue: mainContentRaw) { return selected }
+            if !hidden && !dismissed { return .setup }
+            #if os(iOS)
+            return calendarHidden ? (statsHidden ? .none : .stats) : .calendar
+            #else
+            return statsHidden ? .none : .stats
+            #endif
+        }
+        set { mainContentRaw = newValue.rawValue }
+    }
+    func migrateMainContent() {
+        if HomeMainContent(rawValue: mainContentRaw) == nil { mainContent = mainContent }
+    }
     @Published var revision = 0
     /// Bumped when the guide collapses into the Home setup button, so the button can
     /// draw attention once and people can find the guide again.
@@ -403,7 +421,7 @@ enum SettingsSearchCatalog {
         .init("general.showInMenuBar", "Show in Menu Bar", section: "Appearance", destination: .general, keywords: ["status item", "menu icon"], platforms: [.macOS]),
         .init("general.recordingIndicator", "Show Recording Indicator", section: "Appearance", destination: .general, keywords: ["floating", "panel", "overlay", "REC"], platforms: [.macOS]),
         .init("general.setup", "Setup guide", section: "Home", destination: .general, keywords: ["checklist", "restore", "hidden", "tasks", "set up miniti"]),
-        .init("general.homeStats", "Stats on Home", section: "Home", destination: .general, keywords: ["meetings", "minutes", "filler", "questions", "restore", "hidden"], platforms: [.macOS]),
+        .init("general.homeStats", "Stats on Home", section: "Home", destination: .general, keywords: ["meetings", "minutes", "filler", "questions", "restore", "hidden"]),
         .init("general.interfaceScale", "Interface Scale", section: "Appearance", destination: .general, keywords: ["compact", "standard", "large", "text size"]),
 
         .init("account.subscription", "Subscription", section: "Plan", destination: .account, keywords: ["free", "pro", "upgrade", "manage", "restore"]),
@@ -1214,7 +1232,18 @@ final class AppState: ObservableObject {
     let homeSetupState = HomeSetupState()
     var homeSetupHidden: Bool {
         get { homeSetupState.hidden }
-        set { homeSetupState.hidden = newValue }
+        set {
+            let wasSetup = homeSetupState.mainContent == .setup
+            homeSetupState.hidden = newValue
+            if !newValue { homeSetupState.mainContent = .setup }
+            else if wasSetup {
+                #if os(iOS)
+                homeSetupState.mainContent = .calendar
+                #else
+                homeSetupState.mainContent = homeSetupState.statsHidden ? .none : .stats
+                #endif
+            }
+        }
     }
     var homeSetupDismissed: Bool {
         get { homeSetupState.dismissed }

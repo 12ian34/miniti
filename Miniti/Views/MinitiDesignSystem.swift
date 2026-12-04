@@ -756,6 +756,23 @@ struct MinitiSidebarToggleLabel: View {
 }
 
 /// Home utility actions share typography as well as compact control chrome.
+/// Preferred width survives temporary window constraints.
+enum HomeCalendarWidth {
+    static let minimum: CGFloat = 240
+    static let maximum: CGFloat = 480
+    static func preferred(_ width: CGFloat) -> CGFloat {
+        guard width.isFinite else { return MinitiDesignSystem.HomeSetup.calendarSidebarWidth }
+        return min(max(width, minimum), maximum)
+    }
+    static func isInline(available: CGFloat) -> Bool {
+        available >= MinitiDesignSystem.HomeSetup.minimumContentWidth + minimum
+    }
+    static func displayed(preferred width: CGFloat, available: CGFloat) -> CGFloat {
+        let reserved = isInline(available: available) ? MinitiDesignSystem.HomeSetup.minimumContentWidth : MinitiDesignSystem.HomeSetup.calendarRailWidth
+        return min(preferred(width), max(0, available - reserved))
+    }
+}
+
 struct MinitiHomeActionLabel: View {
     let icon: String
     let label: String

@@ -2808,6 +2808,69 @@ final class AppStateComputationTests: XCTestCase {
         XCTAssertTrue(result.isEmpty)
     }
 
+    @MainActor
+    func testHomeContentMigratesOnceAndStatsRestoresWithoutSetup() {
+        let state = AppState()
+        let home = state.homeSetupState
+        let previous = (home.mainContentRaw, home.hidden, home.dismissed, home.statsHidden, home.calendarHidden)
+        defer {
+            home.hidden = previous.1; home.dismissed = previous.2; home.statsHidden = previous.3
+            home.calendarHidden = previous.4; home.mainContentRaw = previous.0
+        }
+        home.mainContentRaw = ""; home.hidden = false; home.dismissed = false
+        home.migrateMainContent()
+        XCTAssertEqual(home.mainContent, .setup)
+        home.hidden = true
+        home.migrateMainContent()
+        XCTAssertEqual(home.mainContent, .setup, "Migration is one-time")
+        home.mainContentRaw = ""; home.dismissed = true; home.statsHidden = true; home.calendarHidden = true
+        home.migrateMainContent()
+        XCTAssertEqual(home.mainContent, .none)
+        state.selectHomeStats()
+        XCTAssertEqual(HomeSetupState().mainContent, .stats, "Selection survives recreation")
+        XCTAssertTrue(state.homeSetupDismissed, "Stats does not restore dismissed setup")
+        XCTAssertFalse(state.homeSetupState.statsHidden)
+        state.setHomeStatsHidden(true)
+        XCTAssertEqual(home.mainContent, .none)
+        state.setHomeStatsHidden(false)
+        XCTAssertEqual(home.mainContent, .stats)
+    }
+
+    func testHomeCalendarWidthKeepsPreferenceAcrossNarrowWindows() {
+        let preferred = HomeCalendarWidth.preferred(420)
+        XCTAssertEqual(HomeCalendarWidth.displayed(preferred: preferred, available: 700), 340)
+        XCTAssertEqual(HomeCalendarWidth.displayed(preferred: preferred, available: 1000), 420)
+        XCTAssertFalse(HomeCalendarWidth.isInline(available: 500))
+        XCTAssertEqual(HomeCalendarWidth.preferred(.infinity), 320)
+        XCTAssertEqual(HomeCalendarWidth.preferred(100), 240)
+        XCTAssertEqual(HomeCalendarWidth.preferred(1000), 480)
+    }
+
+    func testCoachingChartSelectionUsesRealPointsAcrossMissingMeetings() {
+        let date = Date(timeIntervalSince1970: 100)
+        let first = CoachingChartPoint(id: UUID(), meetingIndex: 1, date: date, value: 2)
+        let last = CoachingChartPoint(id: UUID(), meetingIndex: 4, date: date, value: 9)
+        XCTAssertEqual(CoachingChartPoint.nearest(to: 2, in: [first, last]), first)
+        XCTAssertEqual(CoachingChartPoint.nearest(to: 3, in: [first, last]), last)
+        XCTAssertEqual(CoachingChartPoint.nearest(to: 100, in: [first]), first)
+        XCTAssertNil(CoachingChartPoint.nearest(to: 1, in: []))
+        XCTAssertNil(CoachingChartPoint.nearest(to: nil, in: [first]))
+    }
+
+    func testHomeStatsIncludeWatchAndDeduplicateHistory() {
+        let start = Date(timeIntervalSince1970: 100)
+        let phone = Meeting(title: "phone", startTime: start, endTime: start.addingTimeInterval(60))
+        let watch = Meeting(title: "watch", startTime: start, endTime: start.addingTimeInterval(120))
+        watch.externalSource = "watch"
+        let imported = Meeting(title: "import", startTime: start, endTime: start.addingTimeInterval(600))
+        imported.externalSource = "granola"
+        let empty = Meeting(title: "zero", startTime: start, endTime: start)
+        let totals = HomeStats.meetingTotals([phone, phone, watch, imported, empty])
+        XCTAssertEqual(totals.count, 2)
+        XCTAssertEqual(totals.minutes, 3)
+        XCTAssertEqual(totals.longestMinutes, 2)
+    }
+
     func testHomeStatsTotalsMeetingsTimeAndFillers() {
         let now = Date()
         let a = Meeting(title: "A", startTime: now.addingTimeInterval(-3600), endTime: now)            // 60 min
@@ -2815,18 +2878,18 @@ final class AppStateComputationTests: XCTestCase {
         let live = Meeting(title: "Live", startTime: now.addingTimeInterval(-600), endTime: nil)       // unfinished
         let imported = Meeting(title: "Granola", startTime: now.addingTimeInterval(-7200), endTime: now)
         imported.externalSource = "granola"
-        func row(_ filler: String?, perMinute: Double, minutes: Double, questions: Int = 0) -> TrainingRow {
-            TrainingRow(id: UUID(), date: now, dateString: "", title: "", fillers: perMinute, pace: 0, clarity: 0,
+        func row(_ filler: String?, perMinute: Double, minutes: Double, questions: Int = 0, id: UUID = UUID()) -> TrainingRow {
+            TrainingRow(id: id, date: now, dateString: "", title: "", fillers: perMinute, pace: 0, clarity: 0,
                         questions: questions, durationMinutes: minutes, talkRatio: nil, longestMonologue: 0, topFiller: filler, examples: [:])
         }
         let stats = HomeStats.compute(meetings: [a, b, live, imported], rows: [
-            row("Um", perMinute: 0.5, minutes: 60), row("um ", perMinute: 1, minutes: 30), row("like", perMinute: 0, minutes: 10)])
+            row("Um", perMinute: 0.5, minutes: 60, id: a.id), row("um ", perMinute: 1, minutes: 30, id: b.id), row("like", perMinute: 0, minutes: 10, id: imported.id)])
         XCTAssertEqual(stats.meetingCount, 2, "Unfinished and imported meetings are not counted")
         XCTAssertEqual(stats.recordedMinutes, 90)
         XCTAssertEqual(HomeStats.meetingTotals([a, b, live, imported]).longestMinutes, 60)
         XCTAssertEqual(stats.topFiller, "um", "Case and spacing do not split the same word")
         XCTAssertEqual(stats.topFillerMeetings, 2)
-        XCTAssertEqual(stats.fillersPerMeeting, 20, "(30 + 30 + 0) fillers over 3 meetings")
+        XCTAssertEqual(stats.fillersPerMeeting, 30, "Only the two eligible recordings contribute")
         XCTAssertEqual(HomeStats.fillerStats([row("um", perMinute: 1, minutes: 10, questions: 3), row(nil, perMinute: 0, minutes: 5, questions: 4)]).questionsAsked, 7)
         XCTAssertEqual(HomeStats.formatMinutes(45), "45 min")
         XCTAssertEqual(HomeStats.formatMinutes(605), "10 h 5 min")
@@ -2903,12 +2966,13 @@ final class AppStateComputationTests: XCTestCase {
         XCTAssertEqual(item?.destination, .general)
     }
 
-    @MainActor func testHomeStatsPanelRendersOnlyOnceAMeetingIsFinished() {
+    @MainActor func testHomeStatsPanelRendersEmptyExplanationAndFinishedStats() {
         let store = CoachingOverviewStore()
-        let empty = NSHostingView(rootView: HomeStatsPanel(meetings: [], store: store).frame(width: 480))
-        XCTAssertEqual(empty.fittingSize.height, 0, accuracy: 0.5, "No panel before the first finished meeting")
+        let empty = NSHostingView(rootView: HomeStatsPanel(store: store).frame(width: 480))
+        XCTAssertGreaterThan(empty.fittingSize.height, 40, "Stats is reachable with an empty explanation")
         let finished = Meeting(title: "Done", startTime: Date().addingTimeInterval(-1200), endTime: Date())
-        let host = NSHostingView(rootView: HomeStatsPanel(meetings: [finished], store: store).frame(width: 480))
+        store.refreshIfNeeded(meetings: [finished])
+        let host = NSHostingView(rootView: HomeStatsPanel(store: store).frame(width: 480))
         XCTAssertGreaterThan(host.fittingSize.height, 100, "Header plus two rows of tiles")
     }
 

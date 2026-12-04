@@ -469,6 +469,7 @@ struct MainWindow: View {
             selectPendingSavedMeetingIfNeeded()
         }
         .onChange(of: selectedMeetingID) { _, newValue in
+            coachingOverviewStore.refreshIfNeeded(meetings: meetings)
             dismissMeetingSearchFocus()
             isCompactSidebarPresented = false
             if newValue != coachingOriginMeetingID {
@@ -4650,20 +4651,28 @@ struct HistoryPageView: View {
 
     var body: some View {
         let unfiled = unfiledCount
-        ScrollView {
+        VStack(alignment: .leading, spacing: 0) {
             VStack(alignment: .leading, spacing: 20) {
                 header
                 searchField
                 folderChips(unfiled: unfiled)
-                // Reappears only once three more meetings are unfiled after "not now".
-                if appState.automaticFolderFiling, unfiled >= 3, unfiled >= organisePromptDismissedAt + 3, !searching {
-                    organiseNudge(unfiled: unfiled)
-                }
-                list
             }
             .padding(24)
             .frame(maxWidth: Self.maximumWidth, alignment: .leading)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            ScrollView {
+                VStack(alignment: .leading, spacing: 20) {
+                    // Reappears only once three more meetings are unfiled after "not now".
+                    if appState.automaticFolderFiling, unfiled >= 3, unfiled >= organisePromptDismissedAt + 3, !searching {
+                        organiseNudge(unfiled: unfiled)
+                    }
+                    list
+                }
+                .padding(.horizontal, 24)
+                .padding(.bottom, 24)
+                .frame(maxWidth: Self.maximumWidth, alignment: .leading)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            .accessibilityIdentifier("history.page.list")
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(ColorPalette.Background.primary)

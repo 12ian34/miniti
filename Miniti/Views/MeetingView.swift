@@ -579,8 +579,8 @@ struct ReadyStateView: View {
                     if let coachingStore, !appState.isRecording, !appState.isStartingMeeting,
                        appState.pendingAutoStartEvent == nil {
                         HomeSetupStateObserver(state: appState.homeSetupState) {
-                            if !appState.isHomeSetupExpanded, !appState.homeSetupState.statsHidden {
-                                HomeStatsPanel(meetings: meetings, store: coachingStore) {
+                            if appState.isHomeStatsVisible {
+                                HomeStatsPanel(store: coachingStore) {
                                     appState.setHomeStatsHidden(true)
                                 }
                             }
@@ -771,12 +771,15 @@ private struct HomeCalendarSidebarLayout<Content: View, CalendarContent: View>: 
     @ViewBuilder var content: () -> Content
     @ViewBuilder var calendar: () -> CalendarContent
 
+    @AppStorage("home.calendarWidth.v1") private var preferredWidth = Double(MinitiDesignSystem.HomeSetup.calendarSidebarWidth)
+    @State private var dragStart: CGFloat?
+    @State private var hoveringDivider = false
+
     var body: some View {
         GeometryReader { geometry in
             let expanded = available && !state.calendarHidden
-            let inline = geometry.size.width >= MinitiDesignSystem.HomeSetup.minimumContentWidth + MinitiDesignSystem.HomeSetup.calendarSidebarWidth
-            let panelWidth = min(MinitiDesignSystem.HomeSetup.calendarSidebarWidth,
-                                 max(0, geometry.size.width - MinitiDesignSystem.HomeSetup.calendarRailWidth))
+            let inline = HomeCalendarWidth.isInline(available: geometry.size.width)
+            let panelWidth = HomeCalendarWidth.displayed(preferred: preferredWidth, available: geometry.size.width)
             ZStack(alignment: .trailing) {
                 content()
                     .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -794,6 +797,9 @@ private struct HomeCalendarSidebarLayout<Content: View, CalendarContent: View>: 
                 if available {
                     // Keep section/scroll state and avoid rebuilding event rows on each toggle.
                     sidebar.frame(width: panelWidth)
+                        .overlay(alignment: .leading) {
+                            if expanded { resizeHandle(width: panelWidth) }
+                        }
                         .offset(x: expanded ? 0 : panelWidth)
                         .allowsHitTesting(expanded)
                         .accessibilityHidden(!expanded)
@@ -828,6 +834,52 @@ private struct HomeCalendarSidebarLayout<Content: View, CalendarContent: View>: 
             }
             .clipped()
         }
+    }
+
+    private func setWidth(_ width: CGFloat) {
+        preferredWidth = Double(HomeCalendarWidth.preferred(width).rounded())
+    }
+
+    private func resizeHandle(width: CGFloat) -> some View {
+        Color.clear
+            .frame(width: MinitiDesignSystem.Sidebar.resizeHandleWidth)
+            .contentShape(Rectangle())
+            .onHover { inside in
+                guard inside != hoveringDivider else { return }
+                hoveringDivider = inside
+                if inside { NSCursor.resizeLeftRight.push() } else { NSCursor.pop() }
+            }
+            .onDisappear {
+                if hoveringDivider { NSCursor.pop(); hoveringDivider = false }
+                dragStart = nil
+            }
+            .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
+                .onChanged { value in
+                    if dragStart == nil { dragStart = width }
+                    if let dragStart { setWidth(dragStart - value.translation.width) }
+                }
+                .onEnded { _ in dragStart = nil })
+            .onTapGesture(count: 2) { setWidth(MinitiDesignSystem.HomeSetup.calendarSidebarWidth) }
+            .focusable()
+            .accessibilityElement()
+            .accessibilityLabel("Calendar width")
+            .accessibilityIdentifier("home.calendar.resize")
+            .accessibilityValue("\(Int(width)) points")
+            .accessibilityAdjustableAction { direction in
+                switch direction {
+                case .increment: setWidth(width + 20)
+                case .decrement: setWidth(width - 20)
+                @unknown default: break
+                }
+            }
+            .onMoveCommand { direction in
+                if direction == .left { setWidth(width + 20) }
+                if direction == .right { setWidth(width - 20) }
+            }
+            .contextMenu {
+                Button("Reset calendar width") { setWidth(MinitiDesignSystem.HomeSetup.calendarSidebarWidth) }
+            }
+            .help("Drag to resize the calendar. Double-click to reset. Use left and right arrows when focused.")
     }
 
     private var sidebar: some View {
@@ -3789,105 +3841,5 @@ struct MarkdownExportIssueCard: View {
                 )
         )
         .accessibilityElement(children: .contain)
-    }
-}
-
-
-/// All-time stats on Home, in the Coaching stats style: meetings, time recorded, top filler
-/// word, fillers per meeting, questions asked and longest meeting. Hidden until a meeting is
-/// finished, and hideable (restored in Settings, General).
-struct HomeStatsPanel: View {
-    let meetings: [Meeting]
-    @ObservedObject var store: CoachingOverviewStore
-    var onHide: () -> Void = {}
-
-    var body: some View {
-        let totals = HomeStats.meetingTotals(meetings)
-        if totals.count > 0 {
-            // Coaching results are cached between launches, so this is ready straight
-            // away. "counting" only shows before anything has ever been counted.
-            let coaching: HomeStats.FillerStats? = store.rows.isEmpty && store.isComputing ? nil : HomeStats.fillerStats(store.rows)
-            VStack(alignment: .leading, spacing: MinitiDesignSystem.Spacing.comfortable) {
-                HStack(alignment: .firstTextBaseline) {
-                    Text("your miniti so far")
-                        .font(.system(size: MinitiDesignSystem.CoachingTypography.size(13), weight: .bold, design: .default))
-                        .foregroundStyle(ColorPalette.Text.primary)
-                        .accessibilityAddTraits(.isHeader)
-                    Spacer(minLength: MinitiDesignSystem.Spacing.standard)
-                    Button(action: onHide) {
-                        MinitiControlLabel(role: .secondary) { Text("hide") }
-                    }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Hide stats")
-                    .help("Hide stats. Show them again in Settings, General.")
-                }
-                if store.isBackfilling && !store.rows.isEmpty {
-                    // First launch after an update counts history in the background.
-                    Text("still counting older meetings")
-                        .font(.system(size: MinitiDesignSystem.CoachingTypography.size(10), weight: .medium, design: .default))
-                        .foregroundStyle(ColorPalette.Text.dim)
-                }
-                // Grid rows share one height so paired tiles line up.
-                Grid(horizontalSpacing: MinitiDesignSystem.Spacing.standard, verticalSpacing: MinitiDesignSystem.Spacing.standard) {
-                    GridRow {
-                        tile(icon: "calendar", value: "\(totals.count)",
-                             label: totals.count == 1 ? "meeting" : "meetings", accent: ColorPalette.Text.primary)
-                        tile(icon: "clock", value: HomeStats.formatMinutes(totals.minutes),
-                             spoken: HomeStats.spokenMinutes(totals.minutes),
-                             label: "recorded", accent: ColorPalette.Accent.blue)
-                    }
-                    GridRow {
-                        tile(icon: "quote.opening", value: fillerWord(coaching),
-                             label: fillerWordLabel(coaching), accent: ColorPalette.Coaching.fillers, wraps: true)
-                        tile(icon: "waveform", value: coaching.map { $0.perMeeting.map { "\($0)" } ?? "none yet" } ?? "counting",
-                             label: "fillers per meeting", accent: ColorPalette.Coaching.fillers)
-                    }
-                    GridRow {
-                        tile(icon: "questionmark.bubble", value: coaching.map { "\($0.questionsAsked)" } ?? "counting",
-                             label: "questions you asked", accent: ColorPalette.Coaching.questions)
-                        tile(icon: "hourglass", value: HomeStats.formatMinutes(totals.longestMinutes),
-                             spoken: HomeStats.spokenMinutes(totals.longestMinutes),
-                             label: "longest meeting", accent: ColorPalette.Accent.purple)
-                    }
-                }
-            }
-            .frame(maxWidth: MinitiDesignSystem.HomeSetup.maximumWidth, alignment: .leading)
-        }
-    }
-
-    private func fillerWord(_ fillers: HomeStats.FillerStats?) -> String {
-        guard let fillers else { return "counting" }
-        return fillers.topFiller.map { "\u{201C}\($0)\u{201D}" } ?? "none yet"
-    }
-
-    private func fillerWordLabel(_ fillers: HomeStats.FillerStats?) -> String {
-        guard let fillers, fillers.topFiller != nil else { return "top filler word" }
-        return "top filler in \(fillers.topFillerMeetings) meeting\(fillers.topFillerMeetings == 1 ? "" : "s")"
-    }
-
-    private func tile(icon: String, value: String, spoken: String? = nil, label: String, accent: Color, wraps: Bool = false) -> some View {
-        MinitiCardSurface(style: .inset, contentPadding: MinitiDesignSystem.Spacing.comfortable) {
-            VStack(alignment: .leading, spacing: MinitiDesignSystem.Spacing.small) {
-                Image(systemName: icon)
-                    .font(.system(size: MinitiDesignSystem.CoachingTypography.size(11), weight: .semibold))
-                    .foregroundStyle(accent)
-                    .accessibilityHidden(true)
-                Text(value)
-                    .font(.system(size: MinitiDesignSystem.CoachingTypography.size(18), weight: .semibold, design: .default))
-                    .monospacedDigit()
-                    .foregroundStyle(ColorPalette.Text.primary)
-                    // A long custom filler phrase wraps instead of being cut off.
-                    .lineLimit(wraps ? 3 : 1)
-                    .minimumScaleFactor(wraps ? 1 : 0.7)
-                    .fixedSize(horizontal: false, vertical: wraps)
-                Text(label)
-                    .font(.system(size: MinitiDesignSystem.CoachingTypography.size(10), weight: .medium, design: .default))
-                    .foregroundStyle(ColorPalette.Text.dim)
-                    .fixedSize(horizontal: false, vertical: true)
-            }
-            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
-        }
-        .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(spoken ?? value), \(label)")
     }
 }

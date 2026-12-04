@@ -582,6 +582,12 @@ final class Meeting {
         return nil
     }
 
+    /// Watch is captured by miniti and delivered through an import pipeline.
+    /// Other external sources are imported history, not miniti recordings.
+    var isMinitiRecording: Bool {
+        externalSource == nil || externalSource?.lowercased() == "watch"
+    }
+
     var provenanceDisplayName: String? {
         switch externalSource?.lowercased() {
         case "granola": return "Granola"

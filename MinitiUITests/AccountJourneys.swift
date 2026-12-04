@@ -3568,7 +3568,9 @@ final class AccountJourneys: XCTestCase {
         XCTAssertLessThanOrEqual(language.frame.maxY, start.frame.minY, file: file, line: line)
         XCTAssertGreaterThan(start.frame.minY, app.frame.midY, file: file, line: line)
         XCTAssertLessThan(start.frame.maxY, setup.frame.minY, file: file, line: line)
-        for button in [setup, calendar, feedback] {
+        let stats = app.buttons["home.stats.select"]
+        XCTAssertGreaterThanOrEqual(feedback.frame.minY, setup.frame.maxY, file: file, line: line)
+        for button in [setup, stats, calendar] {
             XCTAssertTrue(button.isHittable, file: file, line: line)
             XCTAssertEqual(button.frame.minY, setup.frame.minY, accuracy: 1, file: file, line: line)
             XCTAssertEqual(button.frame.width, setup.frame.width, accuracy: 1, file: file, line: line)
@@ -3943,10 +3945,91 @@ final class AccountJourneys: XCTestCase {
 
     #endif
 
+    func testHomeStatsPopulatedAtLargeTextKeepsStartVisible() {
+        launch("first", largeText: true, screenshotScene: "home", interfaceScale: 2)
+        let stats = app.buttons["home.stats.select"]
+        XCTAssertTrue(stats.waitForExistence(timeout: 10)); stats.clickOrTap()
+        let heading = app.descendants(matching: .any)["home.stats.heading"].firstMatch
+        XCTAssertTrue(heading.waitForExistence(timeout: 10), app.debugDescription)
+        XCTAssertTrue(app.buttons["home.start"].isHittable)
+        captureAppScreen("Populated Home stats at large text")
+        #if os(macOS)
+        let scroller = app.scrollViews.containing(.any, identifier: "home.stats.heading").firstMatch
+        scroller.scroll(byDeltaX: 0, deltaY: -250)
+        #else
+        app.scrollViews.firstMatch.swipeUp()
+        #endif
+        XCTAssertTrue(app.buttons["home.start"].isHittable)
+        captureAppScreen("Home stats scroll with fixed Start")
+    }
+
+    func testHomeStatsSelectionStaysAvailableAndCalendarWidthPersists() {
+        launch("calendar")
+        app.buttons["account.continueAnonymous"].clickOrTap()
+        XCTAssertTrue(app.buttons["account.continueAnonymous"].waitForNonExistence(timeout: 10))
+        let stats = app.buttons["home.stats.select"]
+        XCTAssertTrue(stats.waitForExistence(timeout: 5))
+        stats.clickOrTap()
+        XCTAssertEqual(stats.value as? String, "shown")
+        XCTAssertTrue(app.buttons["home.start"].isHittable)
+        let heading = app.descendants(matching: .any)["home.stats.heading"].firstMatch
+        XCTAssertTrue(heading.waitForExistence(timeout: 5), app.debugDescription)
+        captureAppScreen("Shared Home stats empty state")
+        #if os(macOS)
+        let divider = app.descendants(matching: .any)["home.calendar.resize"].firstMatch
+        XCTAssertTrue(divider.waitForExistence(timeout: 5), app.debugDescription)
+        let calendarPane = app.scrollViews["home.calendar.sidebar"].firstMatch
+        let before = calendarPane.frame.width
+        let origin = divider.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
+        origin.click(forDuration: 0.1, thenDragTo: origin.withOffset(CGVector(dx: -60, dy: 0)))
+        XCTAssertGreaterThan(calendarPane.frame.width, before + 20)
+        let resized = calendarPane.frame.width
+        captureAppScreen("Calendar resized beside shared stats")
+        app.terminate(); launch("calendar")
+        XCTAssertEqual(calendarPane.frame.width, resized, accuracy: 1)
+        #else
+        XCTAssertEqual(app.buttons["home.calendar.toggle"].value as? String, "hidden")
+        app.terminate(); launch("calendar")
+        #endif
+        XCTAssertEqual(stats.value as? String, "shown", "The main content selection persists")
+        app.buttons["setup.reopen"].clickOrTap()
+        XCTAssertTrue(app.buttons["setup.collapse"].waitForExistence(timeout: 5))
+        stats.clickOrTap()
+        XCTAssertTrue(heading.waitForExistence(timeout: 5))
+    }
+
+    #if os(macOS)
+    func testMacCoachingChartShowsHistoricalValueWithKeyboard() {
+        launch(screenshotScene: "coaching")
+        let stats = app.buttons["coaching.tab.stats"]
+        XCTAssertTrue(stats.waitForExistence(timeout: 10)); stats.click()
+        let chart = app.descendants(matching: .any)["coaching.chart.fillers"].firstMatch
+        XCTAssertTrue(chart.waitForExistence(timeout: 10), app.debugDescription)
+        let scroller = app.scrollViews.containing(.any, identifier: "coaching.chart.fillers").firstMatch
+        XCTAssertTrue(scroller.exists, app.debugDescription)
+        for _ in 0..<8 where !scroller.frame.contains(chart.frame) {
+            scroller.scroll(byDeltaX: 0, deltaY: -180)
+        }
+        XCTAssertTrue(chart.isHittable)
+        chart.click()
+        let before = chart.label
+        app.typeKey(.rightArrow, modifierFlags: [])
+        let value = chart.label
+        XCTAssertNotEqual(value, before, "Keyboard selection changes the actual meeting")
+        XCTAssertTrue(value.contains("Meeting"), value)
+        XCTAssertTrue(value.contains(" on "), value)
+        captureAppScreen("Coaching historical date and value")
+    }
+    #endif
+
     func testHistorySearchPublishesSettledResultsAndEmptyState() {
         #if os(macOS)
         launch("homeKeyboard", screenshotScene: "history-page")
         let field = app.textFields["Search meetings"]
+        XCTAssertTrue(field.waitForExistence(timeout: 10))
+        let headerY = field.frame.minY
+        app.scrollViews["history.page.list"].scroll(byDeltaX: 0, deltaY: -600)
+        XCTAssertEqual(field.frame.minY, headerY, accuracy: 1, "Search stays pinned while the list scrolls")
         #else
         launch("first", screenshotScene: "history")
         openHistory()

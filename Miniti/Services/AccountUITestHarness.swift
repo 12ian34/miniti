@@ -87,6 +87,7 @@ enum AccountUITestHarness {
         if scenario == "folders" { state.automaticFolderCreation = true }
         if !defaults.bool(forKey: "setupFixtureInitialized") {
             UserDefaults.standard.removeObject(forKey: AppState.accessCardDismissedKey(accountID: "acct_ui_fixture"))
+            state.homeSetupState.mainContentRaw = ""
             state.homeSetupHidden = scenario != "setup"
             state.homeSetupState.calendarHidden = false
             state.homeSetupDismissed = false

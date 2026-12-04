@@ -45,6 +45,15 @@ struct MainTabView: View {
                 if ScreenshotMode.isActive { ScreenshotMode.apply(to: appState) }
                 coachingOverviewStore.refreshIfNeeded(meetings: meetings)
             }
+            .onChange(of: selectedTab) { _, _ in
+                coachingOverviewStore.refreshIfNeeded(meetings: meetings)
+            }
+            .onChange(of: appState.currentMeeting?.id) { _, _ in
+                coachingOverviewStore.refreshIfNeeded(meetings: meetings)
+            }
+            .onReceive(NotificationCenter.default.publisher(for: .minitiMeetingsImported)) { _ in
+                coachingOverviewStore.refreshIfNeeded(meetings: meetings)
+            }
             .onChange(of: meetings.count) { _, _ in
                 coachingOverviewStore.refreshIfNeeded(meetings: meetings)
             }
@@ -150,7 +159,7 @@ struct MainTabView: View {
     private func content(for tab: MobileTab) -> some View {
         switch tab {
         case .record:
-            MeetingView_iOS()
+            MeetingView_iOS(coachingStore: coachingOverviewStore)
         case .training:
             NavigationStack(path: $coachingPath) {
                 TrainingMainView(meetings: meetings, store: coachingOverviewStore) { meetingID in

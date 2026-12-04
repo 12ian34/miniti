@@ -4,6 +4,7 @@ import SwiftData
 import UIKit
 
 struct MeetingView_iOS: View {
+    var coachingStore: CoachingOverviewStore? = nil
     @Environment(\.readingMetrics) private var readingMetrics
     @EnvironmentObject var appState: AppState
     @State private var meetingTitle: String = ""
@@ -87,7 +88,7 @@ struct MeetingView_iOS: View {
                 if appState.isRecording || (appState.currentMeeting != nil && !appState.isStartingMeeting) {
                     activeSessionView
                 } else {
-                    ReadyStateView_iOS()
+                    ReadyStateView_iOS(coachingStore: coachingStore)
                 }
             }
             .frame(maxWidth: .infinity, maxHeight: .infinity)
@@ -732,6 +733,7 @@ private struct SmartMeetingBanner_iOS: View {
 // MARK: - Ready State (Home Screen)
 
 struct ReadyStateView_iOS: View {
+    var coachingStore: CoachingOverviewStore? = nil
     @EnvironmentObject var appState: AppState
     @Environment(\.scenePhase) private var scenePhase
     @State private var isMicTesting = false
@@ -771,6 +773,13 @@ struct ReadyStateView_iOS: View {
                     AutoStartBanner_iOS(event: event, countdown: appState.autoStartCountdown)
                 }
 
+                if let coachingStore, appState.pendingAutoStartEvent == nil {
+                    HomeSetupStateObserver(state: appState.homeSetupState) {
+                        if appState.isHomeStatsVisible {
+                            HomeStatsPanel(store: coachingStore) { appState.setHomeStatsHidden(true) }
+                        }
+                    }
+                }
                 HomeSetupOrCalendar {
                     if appState.pendingAutoStartEvent == nil,
                        appState.googleCalendarEnabled, appState.isGoogleCalendarConnected {

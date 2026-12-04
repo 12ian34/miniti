@@ -1,3 +1,5 @@
+- new: view your recording stats from home
+- improvement: home stats include Apple Watch recordings and only count your own questions and fillers
 - improvement: history search stays responsive while searching large libraries.
 - improvement: finalized transcript is saved every five seconds during recording.
 - new: change transcription language during a meeting without starting a new recording

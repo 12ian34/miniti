@@ -1038,14 +1038,14 @@ extension AppState {
     }
 
     var isHomeSetupExpanded: Bool {
-        canShowHomeSetup && !homeSetupHidden && !homeSetupDismissed
+        canShowHomeSetup && homeSetupState.mainContent == .setup && !homeSetupHidden && !homeSetupDismissed
     }
 
     var isHomeCalendarVisible: Bool {
         #if os(macOS)
         !homeSetupState.calendarHidden
         #else
-        !isHomeSetupExpanded && !homeSetupState.calendarHidden
+        homeSetupState.mainContent == .calendar && !homeSetupState.calendarHidden
         #endif
     }
 
@@ -1055,6 +1055,9 @@ extension AppState {
         homeSetupHidden = true
         #endif
         homeSetupState.calendarHidden = wasVisible
+        #if os(iOS)
+        homeSetupState.mainContent = wasVisible ? .none : .calendar
+        #endif
         homeSetupState.revision += 1
     }
 
@@ -1071,9 +1074,22 @@ extension AppState {
         return step == .calendar && calendarNudgeDismissedUntil > Date().timeIntervalSince1970
     }
 
-    /// Mac Home stats visibility. Bumps the revision so Home and Settings update at once.
+    var isHomeStatsVisible: Bool {
+        homeSetupState.mainContent == .stats && !homeSetupState.statsHidden
+    }
+
+    func selectHomeStats() {
+        homeSetupState.hidden = true
+        homeSetupState.statsHidden = false
+        homeSetupState.mainContent = .stats
+        homeSetupState.revision += 1
+    }
+
+    /// Shared visibility and Settings restoration, without reopening onboarding.
     func setHomeStatsHidden(_ hidden: Bool) {
-        homeSetupState.statsHidden = hidden
+        if !hidden { selectHomeStats(); return }
+        homeSetupState.statsHidden = true
+        if homeSetupState.mainContent == .stats { homeSetupState.mainContent = .none }
         homeSetupState.revision += 1
     }
 
@@ -1097,6 +1113,7 @@ extension AppState {
     }
 
     func setHomeSetupDismissed(_ dismissed: Bool) {
+        if dismissed, homeSetupState.mainContent == .setup { homeSetupHidden = true }
         homeSetupDismissed = dismissed
         #if os(iOS)
         if dismissed { homeSetupState.calendarHidden = false }
@@ -1249,34 +1266,68 @@ struct HomeCalendarButton: View {
     }
 }
 
+struct HomeStatsButton: View {
+    var fillsFooterCell = false
+    @EnvironmentObject private var appState: AppState
+    var body: some View {
+        HomeSetupStateObserver(state: appState.homeSetupState) {
+            Button { appState.selectHomeStats() } label: {
+                MinitiHomeActionLabel(icon: "chart.bar", label: "stats",
+                    isEmphasized: appState.isHomeStatsVisible, fillsFooterCell: fillsFooterCell)
+            }
+            .buttonStyle(.plain)
+            .disabled(appState.pendingAutoStartEvent != nil)
+            .accessibilityIdentifier("home.stats.select")
+            .accessibilityLabel("Stats")
+            .accessibilityValue(appState.isHomeStatsVisible ? "shown" : "hidden")
+            .accessibilityShowsLargeContentViewer()
+        }
+    }
+}
+
 /// Equal cells on iOS; left-aligned setup, models and feedback on Mac.
 struct HomeUtilityBar: View {
     @EnvironmentObject private var appState: AppState
 
     var body: some View {
-        #if os(iOS)
-        HStack(spacing: MinitiDesignSystem.Spacing.standard) {
-            HomeSetupButton(fillsFooterCell: true)
-                .accessibilityShowsLargeContentViewer()
-            HomeCalendarButton(fillsFooterCell: true)
-                .accessibilityShowsLargeContentViewer()
-            HomeFeedbackButton(fillsFooterCell: true)
-                .accessibilityShowsLargeContentViewer()
+        VStack(spacing: MinitiDesignSystem.Spacing.small) {
+            #if os(macOS)
+            ViewThatFits(in: .horizontal) {
+                HStack(spacing: MinitiDesignSystem.Spacing.standard) { selectors }
+                    .fixedSize(horizontal: true, vertical: false)
+                VStack(alignment: .leading, spacing: MinitiDesignSystem.Spacing.small) { selectors }
+            }
+            .frame(maxWidth: .infinity, alignment: .leading)
+            #else
+            HStack(spacing: MinitiDesignSystem.Spacing.standard) { selectors }
+            #endif
+            HStack(spacing: MinitiDesignSystem.Spacing.standard) {
+                #if os(macOS) && arch(arm64)
+                LocalModelsStatusButton(transcription: appState.onDeviceTranscription, speakers: appState.onDeviceDiarization)
+                #endif
+                HomeFeedbackButton()
+                #if os(macOS)
+                Spacer(minLength: 0)
+                #endif
+            }
         }
-        // Compact navigation keeps a usable content viewport at accessibility sizes.
-        // Each native button offers the system large-content viewer on long press.
         .dynamicTypeSize(...MinitiDesignSystem.HomeSetup.footerMaximumDynamicTypeSize)
         .fixedSize(horizontal: false, vertical: true)
         .frame(maxWidth: .infinity)
+        .onAppear { appState.homeSetupState.migrateMainContent() }
+    }
+
+    @ViewBuilder private var selectors: some View {
+        HomeSetupButton(fillsFooterCell: fillsCells).accessibilityShowsLargeContentViewer()
+        HomeStatsButton(fillsFooterCell: fillsCells).accessibilityShowsLargeContentViewer()
+        HomeCalendarButton(fillsFooterCell: fillsCells).accessibilityShowsLargeContentViewer()
+    }
+
+    private var fillsCells: Bool {
+        #if os(iOS)
+        true
         #else
-        HStack(spacing: MinitiDesignSystem.Spacing.standard) {
-            HomeSetupButton()
-            #if arch(arm64)
-            LocalModelsStatusButton(transcription: appState.onDeviceTranscription, speakers: appState.onDeviceDiarization)
-            #endif
-            HomeFeedbackButton()
-            Spacer(minLength: 0)
-        }
+        false
         #endif
     }
 }
@@ -1307,17 +1358,15 @@ struct HomeSetupSettingsSection: View {
                 }
             }
             .id("general.setup")
-            #if os(macOS)
             Section("Stats on Home") {
                 Toggle("Show stats on Home", isOn: Binding(
                     get: { !appState.homeSetupState.statsHidden },
                     set: { appState.setHomeStatsHidden(!$0) }))
                     .accessibilityIdentifier("home.stats.settings.visible")
-                Text("Meetings, time recorded, filler words, questions and your longest meeting. Counted on this Mac.")
+                Text("Meetings, time recorded, filler words, questions and your longest meeting. Counted in your history on this device.")
                     .font(.caption).foregroundStyle(ColorPalette.Text.secondary)
             }
             .id("general.homeStats")
-            #endif
         }
     }
 }

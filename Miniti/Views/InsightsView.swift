@@ -2248,6 +2248,9 @@ private struct CoachingMeetingInput: Sendable {
 @MainActor
 final class CoachingOverviewStore: ObservableObject {
     @Published private(set) var rows: [TrainingRow] = []
+    @Published private(set) var homeTotals = HomeStats.MeetingTotals(count: 0, minutes: 0, longestMinutes: 0)
+    @Published private(set) var homeCoaching = HomeStats.fillerStats([])
+    private var homeEligibleIDs: Set<UUID> = []
     @Published private(set) var isComputing = false
 
     private var rowsByMeetingID: [UUID: TrainingRow] = [:]
@@ -2296,7 +2299,7 @@ final class CoachingOverviewStore: ObservableObject {
         // Bump the version when TrainingMetrics, CoachingExampleExtractor or row fields
         // change meaning. The on-disk cache is also discarded on every app build.
         return [
-            "coaching-v5",
+            "coaching-v6",
             meeting.id.uuidString,
             String(meeting.startTime.timeIntervalSinceReferenceDate),
             String(endTime.timeIntervalSinceReferenceDate),
@@ -2313,7 +2316,12 @@ final class CoachingOverviewStore: ObservableObject {
         ].joined(separator: "\u{1E}")
     }
 
-    func refreshIfNeeded(meetings: [Meeting]) {
+    func refreshIfNeeded(meetings input: [Meeting]) {
+        var seen = Set<UUID>()
+        let meetings = input.filter { seen.insert($0.id).inserted }
+        let homeMeetings = HomeStats.eligibleMeetings(meetings)
+        homeEligibleIDs = Set(homeMeetings.map(\.id))
+        homeTotals = HomeStats.meetingTotals(homeMeetings)
         let eligibleIDs = Set(meetings.compactMap { meeting -> UUID? in
             guard meeting.endTime != nil,
                   let duration = meeting.duration,
@@ -2442,7 +2450,14 @@ final class CoachingOverviewStore: ObservableObject {
     }
 
     private func publishRows(in meetings: [Meeting]) {
-        rows = meetings.compactMap { rowsByMeetingID[$0.id] }
+        var seen = Set<UUID>()
+        rows = meetings.compactMap { meeting in
+            guard seen.insert(meeting.id).inserted else { return nil }
+            return rowsByMeetingID[meeting.id]
+        }
+        homeCoaching = HomeStats.fillerStats(rows.filter {
+            homeEligibleIDs.contains($0.id) && completedSignatures[$0.id]?.hasPrefix("coaching-v6\u{1E}") == true
+        })
     }
 
     private static func input(from meeting: Meeting) -> CoachingMeetingInput? {
@@ -2486,8 +2501,7 @@ final class CoachingOverviewStore: ObservableObject {
             selfIDs: input.selfSpeakerIDs
         )
         guard !Task.isCancelled,
-              let speaker = metrics.speakers.first(where: { $0.isLocalMic })
-                ?? metrics.speakers.max(by: { $0.wordCount < $1.wordCount }) else { return nil }
+              let speaker = metrics.speakers.first(where: { $0.isLocalMic }) else { return nil }
         let topFiller = speaker.fillers.first?.word
         let hasOtherSpeaker = metrics.speakers.contains(where: { !$0.isLocalMic })
         let examples = CoachingExampleExtractor.examples(
@@ -2986,13 +3000,25 @@ struct HomeStats: Equatable {
     let fillersPerMeeting: Int?
 
     struct MeetingTotals: Equatable { let count: Int; let minutes: Int; let longestMinutes: Int }
-    struct FillerStats: Equatable { let topFiller: String?; let topFillerMeetings: Int; let perMeeting: Int?; let questionsAsked: Int }
+    struct FillerStats: Equatable {
+        let topFiller: String?; let topFillerMeetings: Int; let perMeeting: Int?; let questionsAsked: Int
+        let coveredMeetings: Int; let fillerMeetings: Int
+    }
+
+    static func eligibleMeetings(_ meetings: [Meeting]) -> [Meeting] {
+        var seen = Set<UUID>()
+        return meetings.filter { meeting in
+            guard meeting.isMinitiRecording, meeting.endTime != nil,
+                  let duration = meeting.duration, duration > 0 else { return false }
+            return seen.insert(meeting.id).inserted
+        }
+    }
 
     static func meetingTotals(_ meetings: [Meeting]) -> MeetingTotals {
         var count = 0
         var seconds: TimeInterval = 0
         var longest: TimeInterval = 0
-        for meeting in meetings where meeting.externalSource == nil {
+        for meeting in eligibleMeetings(meetings) {
             guard let duration = meeting.duration, duration > 0 else { continue }
             count += 1
             seconds += duration
@@ -3006,9 +3032,11 @@ struct HomeStats: Equatable {
         var fillerTotal = 0.0
         var fillerMeetings = 0
         var questions = 0
-        for row in rows {
+        var seen = Set<UUID>()
+        for row in rows where seen.insert(row.id).inserted {
             questions += row.questions
-            if let word = row.topFiller?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !word.isEmpty {
+            if row.fillerCoverageComplete != false,
+               let word = row.topFiller?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !word.isEmpty {
                 tally[word, default: 0] += 1
             }
             if row.durationMinutes > 0, row.fillerCoverageComplete != false {
@@ -3019,12 +3047,13 @@ struct HomeStats: Equatable {
         let top = tally.max { a, b in a.value != b.value ? a.value < b.value : a.key > b.key }
         return FillerStats(topFiller: top?.key, topFillerMeetings: top?.value ?? 0,
                            perMeeting: fillerMeetings > 0 ? Int((fillerTotal / Double(fillerMeetings)).rounded()) : nil,
-                           questionsAsked: questions)
+                           questionsAsked: questions, coveredMeetings: seen.count, fillerMeetings: fillerMeetings)
     }
 
     static func compute(meetings: [Meeting], rows: [TrainingRow]) -> HomeStats {
         let totals = meetingTotals(meetings)
-        let fillers = fillerStats(rows)
+        let eligibleIDs = Set(eligibleMeetings(meetings).map(\.id))
+        let fillers = fillerStats(rows.filter { eligibleIDs.contains($0.id) })
         return HomeStats(meetingCount: totals.count, recordedMinutes: totals.minutes, topFiller: fillers.topFiller,
                          topFillerMeetings: fillers.topFillerMeetings, fillersPerMeeting: fillers.perMeeting)
     }
@@ -3730,11 +3759,16 @@ struct TrainingStatsOverview: View {
     }
 }
 
-struct CoachingChartPoint: Identifiable {
+struct CoachingChartPoint: Identifiable, Equatable {
     let id: UUID
     let meetingIndex: Double
     let date: Date
     let value: Double
+
+    static func nearest(to index: Double?, in points: [CoachingChartPoint]) -> CoachingChartPoint? {
+        guard let index, index.isFinite else { return nil }
+        return points.min { abs($0.meetingIndex - index) < abs($1.meetingIndex - index) }
+    }
 }
 
 private struct TrainingStatHeader: View {
@@ -3933,6 +3967,11 @@ private struct CoachingMetricLineChart: View {
     let metricLabel: String
     let unit: String
 
+    #if os(macOS)
+    @State private var selectedIndex: Double?
+    private var selectedPoint: CoachingChartPoint? { CoachingChartPoint.nearest(to: selectedIndex, in: points) }
+    #endif
+
     private var valueDomain: ClosedRange<Double> {
         guard let minimum = points.map(\.value).min(),
               let maximum = points.map(\.value).max() else { return 0...1 }
@@ -3990,6 +4029,15 @@ private struct CoachingMetricLineChart: View {
                         .foregroundStyle(color)
                     }
 
+                    #if os(macOS)
+                    if let selectedPoint {
+                        RuleMark(x: .value("Selected meeting", selectedPoint.meetingIndex))
+                            .foregroundStyle(ColorPalette.Text.secondary)
+                        PointMark(x: .value("Meeting", selectedPoint.meetingIndex), y: .value(metricLabel, selectedPoint.value))
+                            .symbolSize(60)
+                            .foregroundStyle(color)
+                    }
+                    #endif
                     if let latestPoint {
                         PointMark(
                             x: .value("Latest meeting", latestPoint.meetingIndex),
@@ -4006,6 +4054,34 @@ private struct CoachingMetricLineChart: View {
                         .foregroundStyle(color)
                     }
                 }
+                #if os(macOS)
+                .chartXSelection(value: $selectedIndex)
+                .chartOverlay { proxy in
+                    GeometryReader { geometry in
+                        Color.clear.contentShape(Rectangle())
+                            .onContinuousHover { phase in
+                                switch phase {
+                                case .active(let position):
+                                    guard let plotFrame = proxy.plotFrame else { return }
+                                    let frame = geometry[plotFrame]
+                                    selectedIndex = frame.contains(position) ? proxy.value(atX: position.x - frame.minX, as: Double.self) : nil
+                                case .ended: selectedIndex = nil
+                                }
+                            }
+                    }
+                }
+                .overlay(alignment: .topLeading) {
+                    if let selectedPoint {
+                        Text("\(selectedPoint.date.formatted(date: .abbreviated, time: .omitted)): \(axisLabel(selectedPoint.value)) \(unit)")
+                            .font(.system(size: MinitiDesignSystem.CoachingTypography.size(10), weight: .medium))
+                            .foregroundStyle(ColorPalette.Text.primary)
+                            .padding(MinitiDesignSystem.Spacing.small)
+                            .background(ColorPalette.Background.panel, in: RoundedRectangle(cornerRadius: MinitiDesignSystem.Radius.control))
+                            .padding(MinitiDesignSystem.Spacing.small)
+                            .allowsHitTesting(false)
+                    }
+                }
+                #endif
                 .chartXScale(domain: meetingDomain)
                 .chartYScale(domain: valueDomain)
                 .chartXAxis {
@@ -4051,10 +4127,36 @@ private struct CoachingMetricLineChart: View {
             }
         }
         .frame(height: MinitiDesignSystem.CoachingLayout.statsChartHeight)
+        #if os(macOS)
+        .onChange(of: points) { _, _ in selectedIndex = nil }
+        .focusable()
+        #endif
         .accessibilityElement(children: .ignore)
-        .accessibilityLabel("\(metricLabel) history")
-        .accessibilityValue(accessibilityValue)
+        .accessibilityIdentifier("coaching.chart.\(metricLabel)")
+        .accessibilityLabel("\(metricLabel) history, \(accessibilityValue)")
+        #if os(macOS)
+        .onMoveCommand { direction in
+            if direction == .left { moveSelection(-1) }
+            if direction == .right { moveSelection(1) }
+        }
+        .accessibilityAdjustableAction { direction in
+            switch direction {
+            case .increment: moveSelection(1)
+            case .decrement: moveSelection(-1)
+            @unknown default: break
+            }
+        }
+        #endif
     }
+
+    #if os(macOS)
+    private func moveSelection(_ direction: Int) {
+        guard !points.isEmpty else { return }
+        let current = selectedPoint.flatMap { selected in points.firstIndex { $0.id == selected.id } }
+        let next = min(max((current ?? (direction > 0 ? -1 : points.count)) + direction, 0), points.count - 1)
+        selectedIndex = points[next].meetingIndex
+    }
+    #endif
 
     private func axisLabel(_ value: Double) -> String {
         if value >= 10 || value.rounded() == value {
@@ -4064,9 +4166,14 @@ private struct CoachingMetricLineChart: View {
     }
 
     private var accessibilityValue: String {
-        guard let latestPoint else { return "Not enough meeting history yet" }
+        #if os(macOS)
+        let point = selectedPoint ?? latestPoint
+        #else
+        let point = latestPoint
+        #endif
+        guard let latestPoint = point else { return "Not enough meeting history yet" }
         let date = latestPoint.date.formatted(date: .abbreviated, time: .omitted)
-        return "Latest value \(axisLabel(latestPoint.value)) \(unit) on \(date), across \(points.count) meetings"
+        return "Meeting \(Int(latestPoint.meetingIndex)), \(axisLabel(latestPoint.value)) \(unit) on \(date), across \(points.count) meetings"
     }
 }
 
@@ -4286,4 +4393,73 @@ struct TopicTag: View {
     InsightsView()
         .environmentObject(AppState())
         .frame(width: 700, height: 400)
+}
+
+
+/// Shared Home content; the navigation root supplies its existing Coaching store.
+struct HomeStatsPanel: View {
+    @ObservedObject var store: CoachingOverviewStore
+    var onHide: () -> Void = {}
+    @Environment(\.readingMetrics) private var readingMetrics
+
+    var body: some View {
+        let totals = store.homeTotals
+        let coaching = store.homeCoaching
+        VStack(alignment: .leading, spacing: MinitiDesignSystem.Spacing.comfortable) {
+            HStack(alignment: .firstTextBaseline) {
+                Text("in your history")
+                    .accessibilityIdentifier("home.stats.heading")
+                    .font(.system(size: readingMetrics.dialogHeadingSize, weight: .semibold))
+                    .accessibilityAddTraits(.isHeader)
+                Spacer(minLength: MinitiDesignSystem.Spacing.standard)
+                Button(action: onHide) { MinitiControlLabel(role: .secondary) { Text("hide") } }
+                    .buttonStyle(.plain)
+                    .accessibilityLabel("Hide stats")
+            }
+            if totals.count == 0 {
+                Text("Finish a recording to see your stats here. Recordings from miniti on Mac, iPhone and Apple Watch count when they are in this device's history.")
+                    .font(.system(size: readingMetrics.dialogBodySize))
+                    .foregroundStyle(ColorPalette.Text.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            } else {
+                if store.isComputing || store.isBackfilling {
+                    Text("counting your meetings")
+                        .font(.system(size: readingMetrics.dialogBodySize))
+                        .foregroundStyle(ColorPalette.Text.secondary)
+                }
+                LazyVGrid(columns: Array(repeating: GridItem(.flexible(), spacing: MinitiDesignSystem.Spacing.standard),
+                                         count: readingMetrics.dialogBodySize >= 22 ? 1 : 2),
+                          spacing: MinitiDesignSystem.Spacing.standard) {
+                    tile("\(totals.count)", label: totals.count == 1 ? "meeting" : "meetings", icon: "calendar", accent: ColorPalette.Text.primary)
+                    tile(HomeStats.formatMinutes(totals.minutes), label: "recorded", icon: "clock", accent: ColorPalette.Accent.blue)
+                    tile(coaching.coveredMeetings == 0 ? "unavailable" : (coaching.topFiller.map { "“\($0)”" } ?? "none"),
+                         label: coaching.topFiller == nil ? "top filler word" : "top filler in \(coaching.topFillerMeetings) meeting\(coaching.topFillerMeetings == 1 ? "" : "s")", icon: "quote.opening", accent: ColorPalette.Coaching.fillers)
+                    tile(coaching.perMeeting.map(String.init) ?? "unavailable", label: "fillers per meeting", icon: "waveform", accent: ColorPalette.Coaching.fillers)
+                    tile(coaching.coveredMeetings == 0 ? "unavailable" : String(coaching.questionsAsked), label: "questions you asked", icon: "questionmark.bubble", accent: ColorPalette.Coaching.questions)
+                    tile(HomeStats.formatMinutes(totals.longestMinutes), label: "longest meeting", icon: "hourglass", accent: ColorPalette.Accent.purple)
+                }
+                Text("Personal stats cover \(coaching.coveredMeetings) of \(totals.count) meetings with your speaker identified. Filler counts cover \(coaching.fillerMeetings). Mark yourself in a transcript to include a missing meeting. Top filler is the word most often top in a meeting.")
+                    .font(.system(size: readingMetrics.dialogBodySize))
+                    .foregroundStyle(ColorPalette.Text.secondary)
+                    .fixedSize(horizontal: false, vertical: true)
+            }
+        }
+        .foregroundStyle(ColorPalette.Text.primary)
+        .frame(maxWidth: MinitiDesignSystem.HomeSetup.maximumWidth, alignment: .leading)
+        .accessibilityElement(children: .contain)
+        .accessibilityIdentifier("home.stats.panel")
+    }
+
+    private func tile(_ value: String, label: String, icon: String, accent: Color) -> some View {
+        MinitiCardSurface(style: .inset, contentPadding: MinitiDesignSystem.Spacing.comfortable) {
+            VStack(alignment: .leading, spacing: MinitiDesignSystem.Spacing.small) {
+                Image(systemName: icon).foregroundStyle(accent).accessibilityHidden(true)
+                Text(value).font(.system(size: readingMetrics.dialogHeadingSize, weight: .semibold)).monospacedDigit()
+                Text(label).font(.system(size: readingMetrics.dialogBodySize)).foregroundStyle(ColorPalette.Text.secondary)
+            }
+            .fixedSize(horizontal: false, vertical: true)
+            .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+        .accessibilityElement(children: .combine)
+    }
 }

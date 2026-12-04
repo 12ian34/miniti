@@ -492,6 +492,71 @@ final class TrainingMetricsTests: XCTestCase {
     }
 
     @MainActor
+    func testHomeStatsCacheScaleBenchmark() async {
+        for count in [10, 100, 1_000] {
+            let meetings = (0..<count).map { index in
+                Meeting(title: "History \(index)", startTime: Date(timeIntervalSince1970: Double(index * 1200)),
+                    endTime: Date(timeIntervalSince1970: Double(index * 1200 + 600)),
+                    segments: (0..<20).map { line in
+                        TranscriptSegment(text: "A useful point about the forecast \(line).", speaker: DeepgramService.micSpeakerID, timestamp: Double(line * 20), isFinal: true)
+                    })
+            }
+            let store = CoachingOverviewStore()
+            let start = Date(); store.refreshIfNeeded(meetings: meetings); await store.settle()
+            let cold = Date().timeIntervalSince(start) * 1_000
+            XCTAssertEqual(store.homeTotals.count, count)
+            XCTAssertEqual(store.homeCoaching.coveredMeetings, count)
+            let analysed = store.analysedMeetingCount
+            let warmStart = Date(); store.refreshIfNeeded(meetings: meetings); await store.settle()
+            XCTAssertEqual(store.analysedMeetingCount, analysed)
+            print("HS1 count=\(count) cold_ms=\(cold) warm_ms=\(Date().timeIntervalSince(warmStart) * 1_000)")
+        }
+    }
+
+    @MainActor
+    func testSharedHomeStatsCacheTracksEligibleRowsAndExplicitZero() async {
+        let start = Date(timeIntervalSince1970: 100)
+        let watch = Meeting(title: "Watch", startTime: start, endTime: start.addingTimeInterval(600),
+            segments: [TranscriptSegment(text: "A clear answer", speaker: DeepgramService.micSpeakerID, timestamp: 1, isFinal: true)])
+        watch.externalSource = "watch"
+        let imported = Meeting(title: "Other", startTime: start, endTime: start.addingTimeInterval(600),
+            segments: [TranscriptSegment(text: "Um, why?", speaker: DeepgramService.micSpeakerID, timestamp: 1, isFinal: true)])
+        imported.externalSource = "granola"
+        let store = CoachingOverviewStore()
+        store.refreshIfNeeded(meetings: [watch, watch, imported])
+        await store.settle()
+        XCTAssertEqual(store.homeTotals.count, 1)
+        XCTAssertEqual(store.homeCoaching.coveredMeetings, 1)
+        XCTAssertEqual(store.homeCoaching.questionsAsked, 0)
+        XCTAssertEqual(store.homeCoaching.perMeeting, 0)
+        XCTAssertNil(store.homeCoaching.topFiller)
+        watch.id = UUID() // B4 re-identifies one local row, rather than adding one.
+        store.refreshIfNeeded(meetings: [watch, imported])
+        await store.settle()
+        XCTAssertEqual(store.homeTotals.count, 1)
+        XCTAssertEqual(store.homeCoaching.coveredMeetings, 1)
+        store.refreshIfNeeded(meetings: [])
+        XCTAssertEqual(store.homeTotals.count, 0)
+        XCTAssertEqual(store.homeCoaching.coveredMeetings, 0)
+    }
+
+    @MainActor
+    func testHomePersonalMetricsNeverSubstituteRemoteSpeaker() async {
+        let meeting = Meeting(title: "remote only", startTime: Date(timeIntervalSince1970: 100),
+            endTime: Date(timeIntervalSince1970: 700),
+            segments: [TranscriptSegment(text: "Um, could you send the notes?", speaker: 2, timestamp: 1, isFinal: true)])
+        meeting.selfSpeakerIDs = []
+        let store = CoachingOverviewStore()
+        store.refreshIfNeeded(meetings: [meeting])
+        await store.settle()
+        XCTAssertTrue(store.rows.isEmpty, "A dominant remote speaker is not the user")
+        meeting.selfSpeakerIDs = [2]
+        store.refreshIfNeeded(meetings: [meeting])
+        await store.settle()
+        XCTAssertEqual(store.rows.count, 1, "An explicit self correction restores personal metrics")
+    }
+
+    @MainActor
     func testCoachingOverviewCachesCompletedRowsAndPrunesDeletedMeetingsImmediately() async throws {
         let meeting = Meeting(
             title: "Cached meeting",

@@ -2,9 +2,14 @@
 
 ### Unreleased - v3.12.0
 
-- improvement: history search stays responsive while searching large libraries.
+- new: (iOS) view your recording stats from home
+- improvement: (macOS and iOS) home stats include Apple Watch recordings and only count your own questions and fillers
+- improvement: (macOS) history search stays visible while you scroll
+- improvement: (macOS) drag the calendar divider to resize it
+- new: (macOS) select a Coaching chart point to see its date and value
 
-- improvement: finalized transcript is saved every five seconds during recording.
+- improvement: (macOS and iOS) history search stays responsive while searching large libraries
+- improvement: (macOS and iOS) finalized transcript is saved every five seconds during recording
 
 - new: (macOS and iOS) change transcription language during a meeting without starting a new recording
 - new: (macOS and iOS) Automatic transcribes mixed-language calls with cloud transcription
