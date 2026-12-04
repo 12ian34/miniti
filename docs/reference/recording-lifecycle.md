@@ -1,5 +1,12 @@
 # Recording lifecycle, calendar starts and speaker identity
 
+## 3.12 local language/transport changes
+
+The unreleased [RF1/LG1 package](../releases/3.12.0.md#rf1--lg1-package-checkpoint) supersedes the 800 ms cloud drain and dropped-gap reconnect behavior described in older evidence below. Cloud completion now needs terminal Metadata and a drained sender, within five seconds. Local finish remains bounded by 30 seconds plus its 800 ms delivery window. An incomplete drain is visible and does not block saving existing text.
+
+Language changes use the existing recovery task: prepare credentials/weights, cut at the first never-submitted frame, drain the old engine under its old clock, replace it once and commit the language only after connection. Preflight failure keeps the old engine; post-cut failure attempts one restoration. The five-second handoff retains capture timestamps and source evidence; overflow counts the discarded prefix and rebases at the first retained frame. No submitted/uncertain old packet is replayed. Short capture gaps become silence, long gaps use a new epoch. Stop/account/new-meeting fences invalidate late model/connection work. Shared native menus remain reachable while paused. LG2 saved evidence and Automatic are separate pending work.
+
+
 3.8.0 local candidate: capture start, not credential grant, starts the monotonic usage clock. Stop cancels the coalesced grant owner, freezes active time and queues an owner-bound report before clearing its meeting reference. Canceled starts cannot apply a late grant or leave a live journal. Pause/resume creates a new accounting interval and excludes pause/process downtime. V2 renewals retain one session/root and count active recordings beyond four hours. Complete positive legacy negotiation selects legacy for the whole interval; failed uncaptured starts retain their recording UUID and may retry with a complete successful legacy grant. Existing journals never change accounting version. Local recording usage remains a separate queue. See [3.8.0 evidence](../releases/3.8.0-evidence.md#local-implementation-evidence).
 
 Current shipped contracts, consolidated 2026-10-27. [Audio](audio.md) owns capture/recovery; [patterns](patterns.md) owns save/async boundaries. Historical plans retain detailed transition matrices and rationale.

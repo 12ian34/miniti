@@ -7,6 +7,7 @@ import Darwin
 // Usage:
 //   harness nemotron <lang e.g. en-US|sv-SE|auto> <chunkMs> <out.json> <wav...>
 //   harness apple <locale e.g. en-US> <out.json> <wav...>
+//   harness handoff <out.json> <english.wav> <russian.wav> <french.wav>
 //   harness parakeet <out.json> <wav...>
 // Output: JSON array of {file, text, seconds, wallSeconds, rtf, peakRSSMB, firstPartialLag, meanChunkMs, p95ChunkMs, tokens:[{t,s,e}]}
 
@@ -76,6 +77,33 @@ func runNemotron() async throws {
         FileHandle.standardError.write("done \(f)\n".data(using: .utf8)!)
         try write(rows, out)
     }
+}
+
+func runHandoff() async throws {
+    let latinDir = try await StreamingNemotronMultilingualAsrManager.downloadVariant(languageCode: "en-US", chunkMs: 1120)
+    let fullDir = try await StreamingNemotronMultilingualAsrManager.downloadVariant(languageCode: "ru-RU", chunkMs: 1120)
+    let latin = try await StreamingNemotronMultilingualAsrManager.preloadShared(from: latinDir)
+    let full = try await StreamingNemotronMultilingualAsrManager.preloadShared(from: fullDir)
+    var rows: [[String: Any]] = []
+    for (language, path) in [("en-US", args[3]), ("ru-RU", args[4]), ("en-US", args[3]), ("fr-FR", args[5])] {
+        let samples = try loadSamples(path)
+        let manager = StreamingNemotronMultilingualAsrManager()
+        let loadStart = Date()
+        try await manager.loadFromShared(language == "ru-RU" ? full : latin)
+        await manager.setLanguage(language)
+        let load = Date().timeIntervalSince(loadStart)
+        for start in stride(from: 0, to: samples.count, by: 17920) {
+            _ = try await manager.process(samples: Array(samples[start..<min(start + 17920, samples.count)]))
+        }
+        let finishStart = Date()
+        let (text, tokens) = try await manager.finishWithTokenTimings()
+        let finish = Date().timeIntervalSince(finishStart)
+        rows.append(["language": language, "loadMs": load * 1000, "finishMs": finish * 1000,
+                     "text": text, "tokens": tokens.count, "firstToken": tokens.first?.startTime ?? -1,
+                     "lastToken": tokens.last?.endTime ?? -1, "peakProcessMB": peakRSSMB()])
+        await manager.cleanup()
+    }
+    try JSONSerialization.data(withJSONObject: rows, options: [.prettyPrinted, .sortedKeys]).write(to: URL(fileURLWithPath: args[2]))
 }
 
 func runParakeet() async throws {
@@ -259,6 +287,7 @@ Task {
     do {
         switch mode {
         case "nemotron": try await runNemotron()
+        case "handoff": try await runHandoff()
         case "parakeet": try await runParakeet()
         case "parakeetlive": try await runParakeetLive()
         case "paced": try await runPaced()

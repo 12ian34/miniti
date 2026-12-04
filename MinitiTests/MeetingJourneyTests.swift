@@ -15,7 +15,7 @@ final class MeetingJourneyTests: XCTestCase {
     private var container: ModelContainer!
     private var session: URLSession!
     private var savedDefaults: [String: Any] = [:]
-    private let keys = ["appMode", "acceptedTermsVersion", "privateMode", "webhookURL", "autoExportMarkdown", "autoInferSpeakerNames"]
+    private let keys = ["appMode", "acceptedTermsVersion", "privateMode", "webhookURL", "autoExportMarkdown", "autoInferSpeakerNames", "deepgramApiKey"]
 
     override func setUp() async throws {
         for key in keys { if let value = UserDefaults.standard.object(forKey: key) { savedDefaults[key] = value } }
@@ -1761,4 +1761,77 @@ extension MeetingJourneyTests {
         XCTAssertEqual(meeting.automaticCompletionExportedAt, meeting.endTime)
     }
     #endif
+}
+
+
+extension MeetingJourneyTests {
+    func testLanguageChangeCommitsAfterConnectAndPreservesMeetingAndCaptureClock() async throws {
+        let state = makeState()
+        state.appModeRaw = AppMode.byok.rawValue
+        state.deepgramApiKey = "synthetic"
+        state.meetingLanguage = "en"
+        state.captureSystemAudio = false
+        let meeting = Meeting(title: "language handoff")
+        state.currentMeeting = meeting
+        state.isRecording = true
+        state.recordingDuration = 40
+        state.liveNotes = "keep these notes"
+        let service = try XCTUnwrap(state.deepgramService)
+        service.connectionState = .connected
+        service.finalDrainOperation = { service.receiveSocketJSONForTesting(#"{"type":"Metadata"}"#) }
+        var socket: URLSessionWebSocketTask?
+        service.socketStarter = { socket = $0 }
+        service.socketSend = { _, _, completion in completion(nil) }
+        state.requestTranscriptionLanguage("ru")
+        state.requestTranscriptionLanguage("fr") // A pending change is not an unbounded queue.
+        try await TestSupport.waitUntil { socket != nil }
+        XCTAssertEqual(state.meetingLanguage, "en")
+        XCTAssertEqual(state.pendingTranscriptionLanguage, "ru")
+        for i in 0..<3 {
+            service.sendCapturedAudio(.init(data: Data(count: 32000), captureTime: 100 + Double(i), meetingTime: 40 + Double(i)))
+        }
+        service.urlSession(.shared, webSocketTask: try XCTUnwrap(socket), didOpenWithProtocol: nil)
+        try await TestSupport.waitUntil { state.pendingTranscriptionLanguage == nil }
+        XCTAssertEqual(state.meetingLanguage, "ru")
+        XCTAssertEqual(state.currentMeeting?.id, meeting.id)
+        XCTAssertEqual(state.liveNotes, "keep these notes")
+        XCTAssertEqual(state.recordingDuration, 40)
+        state.recordingDuration = 43 // the simulated three-second capture interval has elapsed
+        service.speakerSegments = [.init(id: UUID(), speaker: 0, text: "русский текст", startTime: 0.5, endTime: 1,
+            isFinal: true, confidence: 1, channelIndex: nil, source: .microphone)]
+        try await TestSupport.waitUntil { state.liveSegments.count == 1 }
+        XCTAssertEqual(state.liveSegments[0].timestamp, 40.5, accuracy: 0.02)
+        state.stopRecording()
+        try await TestSupport.waitUntil { !state.isFinalizingMeeting }
+        XCTAssertEqual(try persistedMeetings().first?.language, "ru")
+    }
+
+    func testStopDuringLanguageHandshakeCannotApplyOrRestartLateConnection() async throws {
+        let state = makeState()
+        state.appModeRaw = AppMode.byok.rawValue
+        state.deepgramApiKey = "synthetic"
+        state.meetingLanguage = "en"
+        state.currentMeeting = Meeting(title: "stop during language switch")
+        state.isRecording = true
+        state.liveSegments = [segment("keep prior text", at: 1)]
+        let service = try XCTUnwrap(state.deepgramService)
+        service.connectionState = .connected
+        service.finalDrainOperation = { service.receiveSocketJSONForTesting(#"{"type":"Metadata"}"#) }
+        var socket: URLSessionWebSocketTask?
+        service.socketStarter = { socket = $0 }
+        state.requestTranscriptionLanguage("ru")
+        try await TestSupport.waitUntil { socket != nil }
+        service.sendCapturedAudio(.init(data: Data(count: 32000), captureTime: 100, meetingTime: 40))
+        let oldSocket = try XCTUnwrap(socket)
+        state.stopRecording()
+        try await TestSupport.waitUntil { !state.isFinalizingMeeting }
+        service.urlSession(.shared, webSocketTask: oldSocket, didOpenWithProtocol: nil)
+        await Task.yield()
+        XCTAssertFalse(state.isRecording)
+        XCTAssertNil(state.pendingTranscriptionLanguage)
+        XCTAssertEqual(state.meetingLanguage, "en")
+        XCTAssertEqual(service.connectionState, .disconnected)
+        XCTAssertTrue(service.audioLossDetected, "the interrupted handoff is reported, not silently lost")
+        XCTAssertEqual(try persistedMeetings().first?.segments.map(\.text), ["keep prior text"])
+    }
 }

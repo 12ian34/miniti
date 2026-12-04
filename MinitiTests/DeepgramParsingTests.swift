@@ -1116,3 +1116,169 @@ final class DeepgramConnectionLifecycleTests: XCTestCase {
         service.disconnect()
     }
 }
+
+
+final class BoundedPCMSenderTests: XCTestCase {
+    private final class Transport: @unchecked Sendable {
+        let lock = NSLock()
+        var values: [UInt8] = []
+        var completions: [BoundedPCMSender.Completion] = []
+        var overflows = 0
+        func send(_ data: Data, completion: @escaping BoundedPCMSender.Completion) {
+            lock.lock(); defer { lock.unlock() }
+            values.append(data.first!); completions.append(completion)
+        }
+        func finish() {
+            lock.lock(); let completion = completions.removeFirst(); lock.unlock()
+            completion()
+        }
+        func overflow() { lock.lock(); overflows += 1; lock.unlock() }
+    }
+
+    func testStalledSendIsBoundedAndQueuedPacketsDrainInOrder() {
+        let sender = BoundedPCMSender()
+        let transport = Transport()
+        sender.begin(limit: 12, send: { transport.send($0, completion: $1) }, overflow: { transport.overflow() })
+        XCTAssertTrue(sender.enqueue(Data(repeating: 1, count: 4)))
+        XCTAssertTrue(sender.enqueue(Data(repeating: 2, count: 4)))
+        XCTAssertTrue(sender.enqueue(Data(repeating: 3, count: 4)))
+        XCTAssertFalse(sender.enqueue(Data(repeating: 4, count: 4)))
+        XCTAssertFalse(sender.enqueue(Data(repeating: 5, count: 4)))
+        XCTAssertEqual(transport.values, [1], "only one socket send may be in flight")
+        XCTAssertEqual(sender.snapshot.queuedBytes + sender.snapshot.activeBytes, 12)
+        XCTAssertEqual(sender.snapshot.droppedBytes, 8)
+        XCTAssertEqual(transport.overflows, 1, "overflow cannot start a recovery storm")
+        sender.stopAccepting()
+        XCTAssertFalse(sender.enqueue(Data([6])))
+        transport.finish(); XCTAssertEqual(transport.values, [1, 2])
+        transport.finish(); XCTAssertEqual(transport.values, [1, 2, 3])
+        transport.finish(); XCTAssertTrue(sender.snapshot.isDrained)
+    }
+
+    func testLateCompletionCannotReplayOrAdvanceTheReplacement() {
+        let sender = BoundedPCMSender()
+        let old = Transport(), replacement = Transport()
+        sender.begin(limit: 12, send: { old.send($0, completion: $1) }, overflow: {})
+        sender.enqueue(Data([1])); sender.enqueue(Data([2]))
+        sender.cancel()
+        sender.begin(limit: 12, send: { replacement.send($0, completion: $1) }, overflow: {})
+        sender.enqueue(Data([3])); sender.enqueue(Data([4]))
+        old.finish()
+        XCTAssertEqual(old.values, [1])
+        XCTAssertEqual(replacement.values, [3])
+        XCTAssertEqual(sender.snapshot.activeBytes, 1)
+        replacement.finish(); XCTAssertEqual(replacement.values, [3, 4])
+        replacement.finish(); XCTAssertTrue(sender.snapshot.isDrained)
+    }
+
+    func testCutTransfersOnlyUnsubmittedFramesWithTheirCaptureTimes() {
+        let sender = BoundedPCMSender(), transport = Transport()
+        sender.begin(limit: 160_000, send: { transport.send($0, completion: $1) }, overflow: {})
+        for i in 1...3 {
+            sender.enqueue(CapturedPCMFrame(data: Data(repeating: UInt8(i), count: 32000),
+                                            captureTime: 100 + Double(i), meetingTime: Double(i)))
+        }
+        let cut = sender.takeUnsubmitted()
+        XCTAssertEqual(cut.map { $0.data.first! }, [2, 3])
+        XCTAssertEqual(cut.first?.meetingTime, 2)
+        XCTAssertEqual(cut.first?.captureTime, 102)
+        transport.finish()
+        XCTAssertEqual(transport.values, [1], "the old completion cannot consume the transferred prefix")
+        XCTAssertTrue(sender.snapshot.isDrained)
+    }
+
+    func testHandoffOverflowMovesAnchorAndCaptureGapIsPadded() {
+        var buffer = PCMTransitionBuffer(bytesPerSecond: 32000)
+        for i in 0..<7 {
+            buffer.append(CapturedPCMFrame(data: Data(repeating: UInt8(i + 1), count: 32000),
+                                          captureTime: 100 + Double(i), meetingTime: Double(i)))
+        }
+        XCTAssertEqual(buffer.bytes, 160000)
+        XCTAssertEqual(buffer.droppedBytes, 64000)
+        XCTAssertEqual(buffer.frames.first?.meetingTime, 2)
+        buffer.append(CapturedPCMFrame(data: Data(repeating: 9, count: 32000), captureTime: 108, meetingTime: 8))
+        XCTAssertEqual(buffer.frames.suffix(2).first?.data, Data(count: 32000), "one-second interruption stays in the provider clock")
+        XCTAssertLessThanOrEqual(buffer.bytes, 160000)
+    }
+
+    @MainActor
+    func testServiceHandoffUsesQueuedCaptureClockAfterDelayedConnection() async throws {
+        let service = DeepgramService()
+        service.configure(credential: "synthetic", authorizationScheme: .token)
+        let transport = Transport()
+        service.socketSend = { _, data, completion in transport.send(data) { completion(nil) } }
+        var socket: URLSessionWebSocketTask?
+        service.socketStarter = { socket = $0 }
+        service.connect(language: "en")
+        service.urlSession(.shared, webSocketTask: try XCTUnwrap(socket), didOpenWithProtocol: nil)
+        try await TestSupport.waitUntil { service.connectionState == .connected }
+        service.sendCapturedAudio(.init(data: Data(repeating: 1, count: 32000), captureTime: 100, meetingTime: 10))
+        service.sendCapturedAudio(.init(data: Data(repeating: 2, count: 32000), captureTime: 101, meetingTime: 11))
+        service.beginAudioHandoff(bytesPerSecond: 32000)
+        service.disconnect()
+        // Three seconds of capture while replacement handshake is outstanding.
+        for i in 2...4 {
+            service.sendCapturedAudio(.init(data: Data(repeating: UInt8(i + 1), count: 32000), captureTime: 100 + Double(i), meetingTime: 10 + Double(i)))
+        }
+        service.connect(language: "ru", preserveSpeakerIdentities: true)
+        service.urlSession(.shared, webSocketTask: try XCTUnwrap(socket), didOpenWithProtocol: nil)
+        try await TestSupport.waitUntil { service.connectionState == .connected }
+        var anchor: Double?
+        XCTAssertTrue(service.finishAudioHandoff { anchor = $0.meetingTime })
+        XCTAssertEqual(anchor, 11, "handshake time is not the first queued frame's capture time")
+        XCTAssertEqual(transport.values, [1, 2])
+        transport.finish() // old uncertain send
+        XCTAssertEqual(transport.values, [1, 2])
+        for _ in 0..<4 { transport.finish() }
+        XCTAssertEqual(transport.values, [1, 2, 3, 4, 5])
+        service.disconnect()
+    }
+
+    @MainActor
+    func testMonoCaptureGapPadsClockAndLongGapStartsHeldEpoch() async throws {
+        let service = DeepgramService()
+        service.configure(credential: "synthetic", authorizationScheme: .token)
+        let transport = Transport()
+        service.socketSend = { _, data, completion in transport.send(data) { completion(nil) } }
+        service.socketStarter = { socket in service.urlSession(.shared, webSocketTask: socket, didOpenWithProtocol: nil) }
+        service.connect(language: "en")
+        try await TestSupport.waitUntil { service.connectionState == .connected }
+        service.sendCapturedAudio(.init(data: Data(repeating: 1, count: 32000), captureTime: 100, meetingTime: 10))
+        transport.finish()
+        service.sendCapturedAudio(.init(data: Data(repeating: 2, count: 32000), captureTime: 102, meetingTime: 12))
+        XCTAssertEqual(transport.values, [1, 0], "one missing second is silence, not timestamp compression")
+        transport.finish(); transport.finish()
+        XCTAssertEqual(transport.values, [1, 0, 2])
+        service.sendCapturedAudio(.init(data: Data(repeating: 3, count: 32000), captureTime: 110, meetingTime: 20))
+        XCTAssertEqual(service.firstHandoffFrame?.meetingTime, 20)
+        XCTAssertEqual(transport.values, [1, 0, 2], "a large gap waits for a new clock epoch")
+        service.disconnect(); service.cancelAudioHandoff()
+    }
+
+    func testTerminalMetadataIsCompletionEvidenceRatherThanTranscript() {
+        let result = DeepgramService.processTranscriptJSONForTesting(#"{"type":"Metadata","request_id":"synthetic"}"#,
+                                                                     segmentationState: .init())
+        guard case .terminalMetadata = result else { return XCTFail("terminal metadata must reach the drain owner") }
+    }
+
+    @MainActor
+    func testDrainCompletesOnTerminalMetadataAndRecordsTimeoutOtherwise() async {
+        let complete = DeepgramService()
+        complete.finalDrainDuration = .seconds(1)
+        complete.finalDrainOperation = {
+            try? await Task.sleep(for: .milliseconds(20))
+            complete.receiveSocketJSONForTesting(#"{"type":"Metadata","request_id":"synthetic"}"#)
+        }
+        let start = ContinuousClock.now
+        await complete.gracefulDisconnect()
+        XCTAssertTrue(complete.lastFinalizationComplete)
+        XCTAssertLessThan(start.duration(to: .now), .milliseconds(500))
+
+        let timeout = DeepgramService()
+        timeout.finalDrainDuration = .milliseconds(60)
+        timeout.finalDrainOperation = { try? await Task.sleep(for: .seconds(10)) }
+        await timeout.gracefulDisconnect()
+        XCTAssertFalse(timeout.lastFinalizationComplete, "a send or elapsed delay is not provider completion")
+    }
+
+}

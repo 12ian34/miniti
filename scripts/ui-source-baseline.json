@@ -745,7 +745,7 @@
       "path": "Miniti/Views/MeetingView.swift",
       "rule": "focus-opt-out",
       "signature": "focusable ( false )",
-      "count": 24
+      "count": 23
     },
     {
       "path": "Miniti/Views/MeetingView.swift",
@@ -775,7 +775,7 @@
       "path": "Miniti/Views/MeetingView.swift",
       "rule": "local-chrome",
       "signature": "RoundedRectangle ( cornerRadius : 3 )",
-      "count": 3
+      "count": 2
     },
     {
       "path": "Miniti/Views/MeetingView.swift",
@@ -787,7 +787,7 @@
       "path": "Miniti/Views/MeetingView.swift",
       "rule": "local-chrome",
       "signature": "RoundedRectangle ( cornerRadius : 6 )",
-      "count": 14
+      "count": 12
     },
     {
       "path": "Miniti/Views/MeetingView.swift",
@@ -949,13 +949,13 @@
       "path": "Miniti/Views/MeetingView.swift",
       "rule": "small-fixed-font",
       "signature": "system ( size : 10 , weight : . semibold , design : . default )",
-      "count": 13
+      "count": 12
     },
     {
       "path": "Miniti/Views/MeetingView.swift",
       "rule": "small-fixed-font",
       "signature": "system ( size : 11 )",
-      "count": 5
+      "count": 4
     },
     {
       "path": "Miniti/Views/MeetingView.swift",
@@ -973,7 +973,7 @@
       "path": "Miniti/Views/MeetingView.swift",
       "rule": "small-fixed-font",
       "signature": "system ( size : 11 , weight : . medium , design : . default )",
-      "count": 22
+      "count": 21
     },
     {
       "path": "Miniti/Views/MeetingView.swift",
@@ -997,7 +997,7 @@
       "path": "Miniti/Views/MeetingView.swift",
       "rule": "small-fixed-font",
       "signature": "system ( size : 11 , weight : . semibold , design : . default )",
-      "count": 17
+      "count": 16
     },
     {
       "path": "Miniti/Views/MeetingView.swift",
@@ -1051,7 +1051,7 @@
       "path": "Miniti/Views/MeetingView.swift",
       "rule": "small-fixed-font",
       "signature": "system ( size : 8 , weight : . semibold )",
-      "count": 3
+      "count": 2
     },
     {
       "path": "Miniti/Views/MeetingView.swift",
@@ -1891,7 +1891,7 @@
       "path": "MinitiMobile/Views/MeetingView_iOS.swift",
       "rule": "small-fixed-font",
       "signature": "system ( size : 9 , weight : . semibold )",
-      "count": 2
+      "count": 1
     },
     {
       "path": "MinitiMobile/Views/SettingsView_iOS.swift",

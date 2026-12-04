@@ -3,6 +3,102 @@ import Foundation
 import AudioToolbox
 import Accelerate
 
+/// A bounded, timestamped stereo mixer. Its owner serializes enqueue/drain; neither
+/// source's callback count sets the output clock. Channel 0 is mic, channel 1 system.
+nonisolated struct CaptureSampleGrid: Sendable {
+    static let rate = 16_000
+    static let blockFrames = 320
+    static let capacity = 8_000
+    struct Counters: Sendable {
+        var micUnderflow = 0
+        var systemUnderflow = 0
+        var late = 0
+        var overflow = 0
+        var clockSlip = 0
+        var schedulerGap = 0
+    }
+    private struct Source: Sendable {
+        var samples = [Int16](repeating: 0, count: capacity)
+        var positions = [Int](repeating: -1, count: capacity)
+        var nextExpected: Int?
+        mutating func insert(_ input: UnsafeBufferPointer<Int16>, start: Int, emitted: Int, counters: inout Counters) {
+            if let nextExpected { counters.clockSlip += abs(start - nextExpected) }
+            nextExpected = start + input.count
+            for index in input.indices {
+                let position = start + index
+                guard position >= emitted else { counters.late += 1; continue }
+                let slot = position % CaptureSampleGrid.capacity
+                if positions[slot] >= emitted && positions[slot] != position { counters.overflow += 1 }
+                samples[slot] = input[index]
+                positions[slot] = position
+            }
+        }
+        func covers(_ range: Range<Int>) -> Bool {
+            range.allSatisfy { positions[$0 % CaptureSampleGrid.capacity] == $0 }
+        }
+        func sample(_ position: Int) -> Int16? {
+            let slot = position % CaptureSampleGrid.capacity
+            return positions[slot] == position ? samples[slot] : nil
+        }
+    }
+    private var mic = Source()
+    private var system = Source()
+    private(set) var anchor: TimeInterval?
+    private(set) var emitted = 0
+    private(set) var capturedEnd = 0
+    private(set) var counters = Counters()
+
+    mutating func enqueue(_ input: UnsafeBufferPointer<Int16>, microphone: Bool, captureStart: TimeInterval) {
+        guard !input.isEmpty, captureStart.isFinite else { return }
+        if anchor == nil { anchor = captureStart }
+        guard let anchor else { return }
+        let start = Int(((captureStart - anchor) * Double(Self.rate)).rounded())
+        capturedEnd = max(capturedEnd, start + input.count)
+        if microphone { mic.insert(input, start: start, emitted: emitted, counters: &counters) }
+        else { system.insert(input, start: start, emitted: emitted, counters: &counters) }
+    }
+
+    /// Live drains advance against host time. Finish drains only captured time and may
+    /// emit a partial final block. The 500 ms wait includes the block's capture interval.
+    mutating func drain(at now: TimeInterval, finishing: Bool = false, emit: (Data, Float, Float, TimeInterval) -> Void) {
+        guard let anchor, now.isFinite else { return }
+        let end = finishing ? capturedEnd : max(0, Int(((now - anchor) * Double(Self.rate)).rounded()))
+        if !finishing, end - emitted > Self.rate {
+            // After a suspended scheduler, older samples no longer fit in the source rings.
+            // Count the gap and resume at retained capture time instead of replaying minutes
+            // of silence in a burst. The transport starts/pads its epoch from this timestamp.
+            let retainedStart = max(emitted, ((end - Self.capacity) / Self.blockFrames) * Self.blockFrames)
+            counters.schedulerGap += retainedStart - emitted
+            emitted = retainedStart
+        }
+        while emitted < end {
+            let count = min(Self.blockFrames, end - emitted)
+            if count < Self.blockFrames && !finishing { break }
+            let range = emitted..<(emitted + count)
+            let complete = mic.covers(range) && system.covers(range)
+            guard finishing || complete || now - (anchor + Double(emitted) / Double(Self.rate)) >= 0.5 - 0.000_001 else { break }
+            var data = Data(count: count * 4)
+            var micSquare: Double = 0
+            var systemSquare: Double = 0
+            data.withUnsafeMutableBytes { raw in
+                let output = raw.bindMemory(to: Int16.self)
+                for i in 0..<count {
+                    let m = mic.sample(emitted + i)
+                    let s = system.sample(emitted + i)
+                    if m == nil { counters.micUnderflow += 1 }
+                    if s == nil { counters.systemUnderflow += 1 }
+                    output[2 * i] = m ?? 0
+                    output[2 * i + 1] = s ?? 0
+                    micSquare += Double(m ?? 0) * Double(m ?? 0)
+                    systemSquare += Double(s ?? 0) * Double(s ?? 0)
+                }
+            }
+            emitted += count
+            emit(data, Float(sqrt(micSquare / Double(count))), Float(sqrt(systemSquare / Double(count))), anchor + Double(emitted - count) / Double(Self.rate))
+        }
+    }
+}
+
 @MainActor
 final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable {
     // Hardware objects below are confined to hardware.queue, never the main actor.
@@ -32,6 +128,7 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
     nonisolated(unsafe) private var tapDeviceProcID: AudioDeviceIOProcID?
     
     nonisolated(unsafe) var onAudioBuffer: (@Sendable (Data) -> Void)?
+    nonisolated(unsafe) var onTimedAudioBuffer: (@Sendable (Data, TimeInterval) -> Void)?
 
     /// Ending-grace suspension. While true, captured audio is dropped before it reaches
     /// `onAudioBuffer` (mic, interleave, and direct system paths) so nothing lands in
@@ -44,6 +141,7 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
         deliveryLock.lock()
         defer { deliveryLock.unlock() }
         guard !isSendSuspended else { return }
+        resetGridLocked(finishing: true)
         isSendSuspended = true
         DebugLogger.shared.log(.audio, "Audio sending suspended (ending grace)")
     }
@@ -54,7 +152,6 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
         guard isSendSuspended else { return }
         isSendSuspended = false
         // Drop any stale system audio buffered while suspended.
-        resetRingBuffer()
         DebugLogger.shared.log(.audio, "Audio sending resumed")
     }
 
@@ -93,23 +190,77 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
     }
     nonisolated(unsafe) private var isSystemAudioActiveForWatchdog = false
     
-    // MARK: - Ring Buffer for Stereo Interleave
-    // When mic + system are both active, system PCM16 is buffered here and the
-    // mic callback interleaves stereo frames for Deepgram multichannel:
-    // ch0 = mic ("You"), ch1 = system (remote speakers via Deepgram diarization).
-    // Pre-allocated Int16 ring buffer avoids Data allocations in the hot path.
-    
-    private let ringCapacity = 8000  // ~500ms at 16kHz mono (samples, not bytes)
-    nonisolated(unsafe) private var ringBuffer: UnsafeMutablePointer<Int16>!
-    nonisolated(unsafe) private var ringWriteIndex = 0
-    nonisolated(unsafe) private var ringReadIndex = 0
-    nonisolated(unsafe) private var ringCount = 0  // samples currently in buffer
-    private let ringLock = NSLock()
+    // MARK: - Timestamped stereo capture grid
+    // The delivery lock owns both source queues and the monotonic scheduler.
     // Serializes the two capture callbacks when either can drive the stereo stream.
     private let deliveryLock = NSLock()
     nonisolated(unsafe) private var lastMicDeliveryAt: CFAbsoluteTime = 0
     nonisolated(unsafe) private var lastSystemDeliveryAt: CFAbsoluteTime = 0
-    nonisolated(unsafe) private var systemDrivingStereo = true
+    nonisolated(unsafe) private var sampleGrid = CaptureSampleGrid()
+    nonisolated(unsafe) private var gridTimer: DispatchSourceTimer?
+    nonisolated(unsafe) private var gridCallback: (@Sendable (Data) -> Void)?
+    nonisolated private let runsGridTimer: Bool
+    private let gridQueue = DispatchQueue(label: "com.miniti.captureGrid", qos: .userInteractive)
+
+    nonisolated private func drainGridLocked(at now: TimeInterval, finishing: Bool = false) {
+        sampleGrid.drain(at: now, finishing: finishing) { [self] data, micEnergy, sysEnergy, capturedAt in
+            let frames = data.count / 4
+            let start = capturedAt
+            sourceLogLock.lock()
+            if sourceEpochHostTime == nil { sourceEpochHostTime = start }
+            sourceLog.append(SourceSample(startTime: start, endTime: start + Double(frames) / 16000,
+                                          micEnergy: micEnergy, sysEnergy: sysEnergy))
+            sourceLogLock.unlock()
+            cumulativeSamplesSent += frames
+            gridCallback?(data)
+            onTimedAudioBuffer?(data, capturedAt)
+        }
+    }
+
+    nonisolated private func enqueueGridLocked(_ samples: UnsafeBufferPointer<Int16>, microphone: Bool,
+                                               captureStart: TimeInterval, callback: (@Sendable (Data) -> Void)?) {
+        gridCallback = callback
+        // Expire old blocks before insertion so the bounded source rings never overwrite
+        // a block whose missing-source wait has already elapsed.
+        drainGridLocked(at: captureStart)
+        sampleGrid.enqueue(samples, microphone: microphone, captureStart: captureStart)
+        drainGridLocked(at: captureStart + Double(samples.count) / 16000)
+        guard runsGridTimer, gridTimer == nil else { return }
+        let timer = DispatchSource.makeTimerSource(queue: gridQueue)
+        timer.schedule(deadline: .now() + .milliseconds(20), repeating: .milliseconds(20))
+        timer.setEventHandler { [weak self] in
+            guard let self else { return }
+            self.deliveryLock.lock()
+            defer { self.deliveryLock.unlock() }
+            guard self.gridTimer != nil, !self.isSendSuspended else { return }
+            self.drainGridLocked(at: ProcessInfo.processInfo.systemUptime)
+        }
+        gridTimer = timer
+        timer.resume()
+    }
+
+    nonisolated private func resetGridLocked(finishing: Bool) {
+        gridTimer?.cancel()
+        gridTimer = nil
+        if finishing { drainGridLocked(at: 0, finishing: true) }
+        if sampleGrid.capturedEnd > 0 {
+            let c = sampleGrid.counters
+            DebugLogger.shared.log(.audio, "Capture grid: emitted=\(sampleGrid.emitted), micUnderflow=\(c.micUnderflow), systemUnderflow=\(c.systemUnderflow), late=\(c.late), overflow=\(c.overflow), timestampDiscontinuity=\(c.clockSlip), schedulerGap=\(c.schedulerGap)")
+        }
+        sampleGrid = CaptureSampleGrid()
+        gridCallback = nil
+    }
+
+    #if MINITI_TEST_HOST
+    nonisolated func flushCaptureGridForTesting(at now: TimeInterval) {
+        deliveryLock.lock(); defer { deliveryLock.unlock() }
+        drainGridLocked(at: now)
+    }
+    nonisolated var captureGridCountersForTesting: CaptureSampleGrid.Counters {
+        deliveryLock.lock(); defer { deliveryLock.unlock() }
+        return sampleGrid.counters
+    }
+    #endif
 
     /// Silence is valid audio. Health requires actual converted buffers, not meter energy
     /// or an engine/socket that merely claims to be running.
@@ -123,10 +274,9 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
     private func resetDelivery() {
         deliveryLock.lock()
         defer { deliveryLock.unlock() }
+        resetGridLocked(finishing: true)
         lastMicDeliveryAt = 0
         lastSystemDeliveryAt = 0
-        systemDrivingStereo = true
-        resetRingBuffer()
     }
     
     // Display-level EMA only (no longer used for Deepgram AGC).
@@ -140,13 +290,8 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
     nonisolated(unsafe) private var sysOutputFrameCount: Int = 0
     nonisolated(unsafe) private var sysNonSilentCallbacks: Int = 0
     nonisolated(unsafe) private var sysSilentCallbacks: Int = 0
-    nonisolated(unsafe) private var ringSamplesAppended: Int = 0
-    nonisolated(unsafe) private var ringSamplesDrained: Int = 0
-    nonisolated(unsafe) private var interleaveWithSystemCount: Int = 0
-    nonisolated(unsafe) private var interleaveMicPadCount: Int = 0
     nonisolated(unsafe) private var lastSystemHeartbeat: CFAbsoluteTime = 0
     nonisolated(unsafe) private var lastSystemCallbackAt: CFAbsoluteTime = 0
-    nonisolated(unsafe) private var lastNoSystemInterleaveWarning: CFAbsoluteTime = 0
     nonisolated(unsafe) private var lastSystemNonSilentAt: CFAbsoluteTime = 0
     nonisolated(unsafe) private var lastSystemAutoRestartAt: CFAbsoluteTime = 0
     /// Rebuilds of a tap that has never carried signal this capture (see
@@ -246,6 +391,7 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
     private let sourceLogLock = NSLock()
     /// Cumulative frames sent to Deepgram (per channel), for stream time.
     nonisolated(unsafe) private var cumulativeSamplesSent: Int = 0
+    nonisolated(unsafe) private var sourceEpochHostTime: TimeInterval?
     
     /// Returns the dominant audio source for a given time range in the stream.
     /// - Returns: `.system` if system audio energy exceeded mic, `.mic` if mic was louder, `.unknown` if no data.
@@ -290,8 +436,8 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
         sourceLogLock.lock()
         defer { sourceLogLock.unlock() }
         
-        let windowStart = min(startTime, endTime)
-        let windowEnd = max(startTime, endTime)
+        let windowStart = min(startTime, endTime) + (sourceEpochHostTime ?? 0)
+        let windowEnd = max(startTime, endTime) + (sourceEpochHostTime ?? 0)
         let fallbackMidpoint = (windowStart + windowEnd) * 0.5
         let fallbackMaxDistance: Double = 1.5
         
@@ -356,7 +502,19 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
         sourceLogLock.lock()
         sourceLog.removeAll()
         cumulativeSamplesSent = 0
+        sourceEpochHostTime = nil
         sourceLogLock.unlock()
+    }
+
+    /// Rebase only the reader. Capture evidence for queued frames remains in the ring.
+    func rebaseSourceTracking(to captureTime: TimeInterval) {
+        sourceLogLock.lock(); defer { sourceLogLock.unlock() }
+        sourceEpochHostTime = captureTime
+    }
+
+    func skipSourceCapturePause(_ duration: TimeInterval) {
+        sourceLogLock.lock(); defer { sourceLogLock.unlock() }
+        if let origin = sourceEpochHostTime { sourceEpochHostTime = origin + duration }
     }
 
     #if DEBUG
@@ -390,6 +548,7 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
     init(microphoneStart: (() async throws -> Void)?, systemAudioStart: (() throws -> Void)?,
          hardware: AudioHardwareExecutor = AudioHardwareExecutor(),
          microphoneRouteProbe: (@Sendable () -> MicRoute?)? = nil) {
+        self.runsGridTimer = microphoneStart == nil && systemAudioStart == nil
         self.microphoneStart = microphoneStart
         self.systemAudioStart = systemAudioStart
         self.hardware = hardware
@@ -405,8 +564,6 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
                 self.onHardwareFailure?()
             }
         }
-        ringBuffer = .allocate(capacity: ringCapacity)
-        ringBuffer.initialize(repeating: 0, count: ringCapacity)
         if microphoneStart == nil, systemAudioStart == nil {
             Task { [weak self] in
                 guard let self else { return }
@@ -823,10 +980,7 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
     }
     
     deinit {
-        ringBuffer?.deinitialize(count: ringCapacity)
-        ringBuffer?.deallocate()
-        sysScratch.deinitialize(count: sysScratchCapacity)
-        sysScratch.deallocate()
+        gridTimer?.cancel()
         systemMonoScratch.deinitialize(count: systemDSPScratchCapacity)
         systemMonoScratch.deallocate()
         systemScaledScratch.deinitialize(count: systemDSPScratchCapacity)
@@ -840,13 +994,8 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
         sysOutputFrameCount = 0
         sysNonSilentCallbacks = 0
         sysSilentCallbacks = 0
-        ringSamplesAppended = 0
-        ringSamplesDrained = 0
-        interleaveWithSystemCount = 0
-        interleaveMicPadCount = 0
         lastSystemHeartbeat = CFAbsoluteTimeGetCurrent()
         lastSystemCallbackAt = lastSystemHeartbeat
-        lastNoSystemInterleaveWarning = 0
         lastSystemNonSilentAt = lastSystemHeartbeat
         lastSystemAutoRestartAt = 0
         silentFromBirthRebuilds = 0
@@ -874,10 +1023,9 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
         )
     }
     
-    nonisolated private func currentRingSampleCount() -> Int {
-        ringLock.lock()
-        defer { ringLock.unlock() }
-        return ringCount
+    nonisolated private func currentGridSampleCount() -> Int {
+        deliveryLock.lock(); defer { deliveryLock.unlock() }
+        return min(CaptureSampleGrid.capacity, max(0, sampleGrid.capturedEnd - sampleGrid.emitted))
     }
 
     private func setSystemAudioActive(_ active: Bool) {
@@ -978,10 +1126,10 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
         if AccountUITestHarness.isActive { isCapturing = false; return }
         #endif
         if isCapturing {
-            let ringNow = currentRingSampleCount()
+            let ringNow = currentGridSampleCount()
             DebugLogger.shared.log(
                 .audio,
-                "Capture stop summary: micBuf=\(micBufferCount), sysCb=\(sysCallbackCount), sysNonSilent=\(sysNonSilentCallbacks), interleave(sys=\(interleaveWithSystemCount), micPad=\(interleaveMicPadCount)), ring(appended=\(ringSamplesAppended), drained=\(ringSamplesDrained), left=\(ringNow))"
+                "Capture stop summary: micBuf=\(micBufferCount), sysCb=\(sysCallbackCount), sysNonSilent=\(sysNonSilentCallbacks), gridQueued=\(ringNow)"
             )
         }
         stopMicrophoneCapture()
@@ -1127,7 +1275,7 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
         var activeConverter: AVAudioConverter?
         var activeInputSampleRate: Double = 0
         var activeInputChannels: AVAudioChannelCount = 0
-        inputNode.installTap(onBus: 0, bufferSize: 4096, format: nil) { [weak self] buffer, _ in
+        inputNode.installTap(onBus: 0, bufferSize: 4096, format: nil) { [weak self] buffer, time in
             guard let self else { return }
             gate.perform {
                 let inFormat = buffer.format
@@ -1145,7 +1293,7 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
                 }
             
                 guard let converter = activeConverter else { return }
-                self.processAudioBuffer(buffer, converter: converter, outputFormat: outputFormat, targetRate: targetRate, callback: onBuffer, gate: gate)
+                self.processAudioBuffer(buffer, converter: converter, outputFormat: outputFormat, targetRate: targetRate, captureTime: time, callback: onBuffer, gate: gate)
             }
         }
         
@@ -1278,7 +1426,6 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
             
             let mixWithMic = self.isMicActive
             do {
-                self.resetRingBuffer()
                 self.stopSystemAudioCapture()
                 try await self.startSystemAudioCapture()
                 self.setSystemAudioActive(true)
@@ -1564,8 +1711,7 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
         }
 
         do {
-            resetRingBuffer()
-            stopSystemAudioCapture()
+                stopSystemAudioCapture()
             try await startSystemAudioCapture()
             setSystemAudioActive(true)
             let restartedAt = CFAbsoluteTimeGetCurrent()
@@ -1648,8 +1794,7 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
         guard isCapturing, generation == captureGeneration, !Task.isCancelled else { return }
         
         do {
-            resetRingBuffer()
-            stopSystemAudioCapture()
+                stopSystemAudioCapture()
             try await startSystemAudioCapture()
             setSystemAudioActive(true)
             let restartedAt = CFAbsoluteTimeGetCurrent()
@@ -1712,7 +1857,6 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
             }
             
             do {
-                self.resetRingBuffer()
                 self.stopSystemAudioCapture()
                 try await self.startSystemAudioCapture()
                 self.setSystemAudioActive(true)
@@ -1923,11 +2067,12 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
         let queue = DispatchQueue(label: "com.miniti.systemAudioTap", qos: .userInteractive)
         
         var procID: AudioDeviceIOProcID?
-        err = AudioDeviceCreateIOProcIDWithBlock(&procID, aggDeviceID, queue) { [weak self] _, inInputData, _, _, _ in
+        err = AudioDeviceCreateIOProcIDWithBlock(&procID, aggDeviceID, queue) { [weak self] _, inInputData, inputTime, _, _ in
             guard let self else { return }
             gate.perform {
                 self.processSystemAudioCallback(
                     inInputData: inInputData,
+                    captureTime: inputTime.pointee,
                     inputFormat: inputFormat,
                     targetRate: targetRate,
                     mixWithMic: multichannel,
@@ -2009,6 +2154,7 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
     
     nonisolated private func processSystemAudioCallback(
         inInputData: UnsafePointer<AudioBufferList>,
+        captureTime: AudioTimeStamp,
         inputFormat: AVAudioFormat,
         targetRate: Double,
         mixWithMic: Bool,
@@ -2233,13 +2379,13 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
         
         if now - lastSystemHeartbeat > 10.0 {
             lastSystemHeartbeat = now
-            let ringNow = currentRingSampleCount()
+            let ringNow = currentGridSampleCount()
             let nonSilentPct = sysCallbackCount > 0
                 ? (Double(sysNonSilentCallbacks) / Double(sysCallbackCount) * 100.0)
                 : 0
             DebugLogger.shared.log(
                 .audio,
-                "System heartbeat: callbacks=\(sysCallbackCount), inFrames=\(sysInputFrameCount), outFrames=\(sysOutputFrameCount), inRMS=\(String(format: "%.5f", normalizedInputRMS)), nonSilent=\(String(format: "%.1f", nonSilentPct))%, ring=\(ringNow)/\(ringCapacity)"
+                "System heartbeat: callbacks=\(sysCallbackCount), inFrames=\(sysInputFrameCount), outFrames=\(sysOutputFrameCount), inRMS=\(String(format: "%.5f", normalizedInputRMS)), nonSilent=\(String(format: "%.1f", nonSilentPct))%, gridQueued=\(ringNow)"
             )
             if sysCallbackCount > 60 && sysNonSilentCallbacks == 0 {
                 DebugLogger.shared.log(.audio, "System warning: tap callbacks are active but all buffers are near-silent")
@@ -2296,110 +2442,39 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
         // Ending-grace suspension: drop system audio instead of buffering or sending it.
         guard !isSendSuspended else { return }
 
-        deliverSystemPCM(data, multichannel: mixWithMic, at: CFAbsoluteTimeGetCurrent(), callback: directCallback)
+        deliverSystemPCM(data, multichannel: mixWithMic, at: CFAbsoluteTimeGetCurrent(), captureStart: captureTime.mFlags.contains(.hostTimeValid) ? AVAudioTime.seconds(forHostTime: captureTime.mHostTime) : ProcessInfo.processInfo.systemUptime - Double(data.count / 2) / 16000, callback: directCallback)
     }
 
     /// The system callback drives stereo while the mic is missing. Never send mono into
     /// the already-open two-channel socket, and never wait indefinitely for a dead mic.
-    nonisolated func deliverSystemPCM(_ data: Data, multichannel: Bool, at now: CFAbsoluteTime, callback: (@Sendable (Data) -> Void)?) {
+    nonisolated func deliverSystemPCM(_ data: Data, multichannel: Bool, at now: CFAbsoluteTime, captureStart: TimeInterval? = nil, callback: (@Sendable (Data) -> Void)?) {
         guard !data.isEmpty else { return }
         deliveryLock.lock()
         defer { deliveryLock.unlock() }
         lastSystemDeliveryAt = now
         guard !isSendSuspended else { return }
-        if multichannel, lastMicDeliveryAt > 0, now - lastMicDeliveryAt < 0.5 {
-            appendToRingBuffer(data)
-            return
-        }
         if multichannel {
-            systemDrivingStereo = true
-            // Buffered samples predate the fallback clock. Do not replay them when the
-            // microphone returns, which would duplicate remote speech at a later time.
-            resetRingBuffer()
+            data.withUnsafeBytes { raw in
+                enqueueGridLocked(raw.bindMemory(to: Int16.self), microphone: false,
+                                  captureStart: captureStart ?? now, callback: callback)
+            }
+            return
         }
         let count = data.count / MemoryLayout<Int16>.size
         sourceLogLock.lock()
-        let start = Double(cumulativeSamplesSent) / 16000
+        let start = captureStart ?? now
+        if sourceEpochHostTime == nil { sourceEpochHostTime = start }
         sourceLog.append(SourceSample(startTime: start, endTime: start + Double(count) / 16000, micEnergy: 0, sysEnergy: 1))
         cumulativeSamplesSent += count
         sourceLogLock.unlock()
-        if multichannel {
-            var stereo = Data(count: data.count * 2)
-            stereo.withUnsafeMutableBytes { destination in
-                data.withUnsafeBytes { source in
-                    let samples = source.bindMemory(to: Int16.self)
-                    let output = destination.bindMemory(to: Int16.self)
-                    for i in samples.indices { output[i * 2 + 1] = samples[i] }
-                }
-            }
-            callback?(stereo)
-        } else {
-            callback?(data)
-        }
-    }
-    
-    // MARK: - Ring Buffer Operations (lock-protected, no allocations)
-    
-    nonisolated private func appendToRingBuffer(_ data: Data) {
-        data.withUnsafeBytes { raw in
-            guard let basePtr = raw.baseAddress else { return }
-            let int16Ptr = basePtr.assumingMemoryBound(to: Int16.self)
-            let sampleCount = raw.count / MemoryLayout<Int16>.size
-            ringSamplesAppended += sampleCount
-            
-            ringLock.lock()
-            defer { ringLock.unlock() }
-            
-            for i in 0..<sampleCount {
-                ringBuffer[ringWriteIndex] = int16Ptr[i]
-                ringWriteIndex = (ringWriteIndex + 1) % ringCapacity
-                if ringCount < ringCapacity {
-                    ringCount += 1
-                } else {
-                    // Overwrite oldest: advance read index
-                    ringReadIndex = (ringReadIndex + 1) % ringCapacity
-                }
-            }
-        }
-    }
-    
-    /// Drain up to `maxSamples` from the ring buffer into `output`.
-    /// Returns actual number of samples written.
-    nonisolated private func drainRingBuffer(into output: UnsafeMutablePointer<Int16>, maxSamples: Int) -> Int {
-        ringLock.lock()
-        defer { ringLock.unlock() }
-        
-        let drainCount = min(ringCount, maxSamples)
-        for i in 0..<drainCount {
-            output[i] = ringBuffer[ringReadIndex]
-            ringReadIndex = (ringReadIndex + 1) % ringCapacity
-        }
-        ringCount -= drainCount
-        ringSamplesDrained += drainCount
-        return drainCount
-    }
-    
-    nonisolated private func resetRingBuffer() {
-        ringLock.lock()
-        ringWriteIndex = 0
-        ringReadIndex = 0
-        ringCount = 0
-        ringLock.unlock()
+        callback?(data)
+        onTimedAudioBuffer?(data, captureStart ?? now)
     }
     
     // MARK: - Audio Processing (vDSP accelerated)
-    
     nonisolated(unsafe) private var lastMicLevelUpdate: CFAbsoluteTime = 0
-    nonisolated(unsafe) private var lastInterleaveDebugLog: CFAbsoluteTime = 0
-    private let sysScratchCapacity = 4096
-    // Scratch buffer for draining system audio before stereo interleave.
-    nonisolated(unsafe) private let sysScratch: UnsafeMutablePointer<Int16> = {
-        let ptr = UnsafeMutablePointer<Int16>.allocate(capacity: 4096)
-        ptr.initialize(repeating: 0, count: 4096)
-        return ptr
-    }()
-    
-    nonisolated private func processAudioBuffer(_ buffer: AVAudioPCMBuffer, converter: AVAudioConverter, outputFormat: AVAudioFormat, targetRate: Double, callback: (@Sendable (Data) -> Void)?, gate: AudioCaptureDeliveryGate) {
+
+    nonisolated private func processAudioBuffer(_ buffer: AVAudioPCMBuffer, converter: AVAudioConverter, outputFormat: AVAudioFormat, targetRate: Double, captureTime: AVAudioTime, callback: (@Sendable (Data) -> Void)?, gate: AudioCaptureDeliveryGate) {
         let frameCount = AVAudioFrameCount(targetRate * Double(buffer.frameLength) / buffer.format.sampleRate)
         
         guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: frameCount) else { return }
@@ -2433,96 +2508,40 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
         if now - lastMicHeartbeat > 10.0 {
             lastMicHeartbeat = now
             let level = calculateLevelVDSP(buffer)
-            let ringNow = currentRingSampleCount()
+            let ringNow = currentGridSampleCount()
             DebugLogger.shared.log(
                 .audio,
-                "Mic heartbeat: buffers=\(micBufferCount), level=\(String(format: "%.5f", level)), frames=\(micSamples), interleave(sys=\(interleaveWithSystemCount), micPad=\(interleaveMicPadCount)), sys(cb=\(sysCallbackCount), nonSilent=\(sysNonSilentCallbacks)), ring=\(ringNow)/\(ringCapacity)"
+                "Mic heartbeat: buffers=\(micBufferCount), level=\(String(format: "%.5f", level)), frames=\(micSamples), sys(cb=\(sysCallbackCount), nonSilent=\(sysNonSilentCallbacks)), gridQueued=\(ringNow)"
             )
         }
         
-        deliverMicrophonePCM(micPtr, count: micSamples, multichannel: expectsMicAudio && expectsSystemAudio, at: now, callback: callback)
+        deliverMicrophonePCM(micPtr, count: micSamples, multichannel: expectsMicAudio && expectsSystemAudio, at: now, captureStart: captureTime.isHostTimeValid ? AVAudioTime.seconds(forHostTime: captureTime.hostTime) : ProcessInfo.processInfo.systemUptime - Double(micSamples) / 16000, callback: callback)
     }
 
-    nonisolated func deliverMicrophonePCM(_ micPtr: UnsafePointer<Int16>, count micSamples: Int, multichannel wantsMultichannel: Bool, at now: CFAbsoluteTime, callback: (@Sendable (Data) -> Void)?) {
+    nonisolated func deliverMicrophonePCM(_ micPtr: UnsafePointer<Int16>, count micSamples: Int, multichannel wantsMultichannel: Bool, at now: CFAbsoluteTime, captureStart: TimeInterval? = nil, callback: (@Sendable (Data) -> Void)?) {
         guard micSamples > 0 else { return }
         deliveryLock.lock()
         defer { deliveryLock.unlock() }
         lastMicDeliveryAt = now
-        if systemDrivingStereo {
-            resetRingBuffer()
-            systemDrivingStereo = false
-        }
-        // Ending-grace suspension: metering above stays live, but no samples are accounted
-        // or delivered, so the Deepgram sample clock and source log pause in step.
         guard !isSendSuspended else { return }
-
-        if micSamples > sysScratchCapacity && now - lastNoSystemInterleaveWarning > 5.0 {
-            lastNoSystemInterleaveWarning = now
-            DebugLogger.shared.log(
-                .audio,
-                "Interleave warning: mic frame count (\(micSamples)) exceeds scratch capacity (\(sysScratchCapacity)); draining system audio in chunks"
-            )
-        }
-        let drainCap = min(micSamples, sysScratchCapacity)
-        let sysDrained = wantsMultichannel
-            ? drainRingBuffer(into: sysScratch, maxSamples: drainCap)
-            : 0
-        
         if wantsMultichannel {
-            // Stereo for Deepgram multichannel: always emit ch0=mic, ch1=system.
-            // Pad system with silence on underrun so channel count stays stable.
-            if sysDrained > 0 {
-                interleaveWithSystemCount += 1
-            } else {
-                interleaveMicPadCount += 1
-                if sysCallbackCount > 0 && now - lastNoSystemInterleaveWarning > 5.0 {
-                    lastNoSystemInterleaveWarning = now
-                    DebugLogger.shared.log(
-                        .audio,
-                        "Interleave warning: no system samples drained (ring empty). sysCb=\(sysCallbackCount), sysNonSilent=\(sysNonSilentCallbacks)"
-                    )
-                }
-            }
-            
-            let micRMS = Self.rmsInt16(micPtr, count: micSamples)
-            let sysRMS = Self.rmsInt16(sysScratch, count: sysDrained)
-            
-            let bufferStartTime = Double(cumulativeSamplesSent) / 16000.0
-            let bufferEndTime = bufferStartTime + (Double(micSamples) / 16000.0)
-            sourceLogLock.lock()
-            sourceLog.append(SourceSample(startTime: bufferStartTime, endTime: bufferEndTime, micEnergy: micRMS, sysEnergy: sysRMS))
-            sourceLogLock.unlock()
-            
-            if now - lastInterleaveDebugLog > 30.0 && (micRMS > 30 || sysRMS > 30) {
-                lastInterleaveDebugLog = now
-                DebugLogger.shared.log(
-                    .audio,
-                    "Audio interleave: frames=\(micSamples), sysDrained=\(sysDrained), micRMS=\(String(format: "%.0f", micRMS)), sysRMS=\(String(format: "%.0f", sysRMS))"
-                )
-            }
-            
-            cumulativeSamplesSent += micSamples
-            let data = Self.interleaveStereoInt16(
-                mic: micPtr,
-                micCount: micSamples,
-                sys: sysScratch,
-                sysCount: sysDrained
-            )
-            callback?(data)
+            enqueueGridLocked(UnsafeBufferPointer(start: micPtr, count: micSamples), microphone: true,
+                              captureStart: captureStart ?? now, callback: callback)
         } else {
-            // Mic-only mono path (system-only uses the direct system callback).
-            let bufferStartTime = Double(cumulativeSamplesSent) / 16000.0
-            let bufferEndTime = bufferStartTime + (Double(micSamples) / 16000.0)
+            let start = captureStart ?? now
             sourceLogLock.lock()
-            sourceLog.append(SourceSample(startTime: bufferStartTime, endTime: bufferEndTime, micEnergy: 1.0, sysEnergy: 0.0))
+            if sourceEpochHostTime == nil { sourceEpochHostTime = start }
+            sourceLog.append(SourceSample(startTime: start, endTime: start + Double(micSamples) / 16000,
+                                          micEnergy: 1, sysEnergy: 0))
             sourceLogLock.unlock()
-            
             cumulativeSamplesSent += micSamples
             let data = Data(bytes: micPtr, count: micSamples * MemoryLayout<Int16>.size)
             callback?(data)
+            onTimedAudioBuffer?(data, captureStart ?? now)
         }
     }
     
+
     /// RMS level calculation using vDSP (vectorized)
     nonisolated private func calculateLevelVDSP(_ buffer: AVAudioPCMBuffer) -> Float {
         guard let channelData = buffer.floatChannelData else { return 0 }

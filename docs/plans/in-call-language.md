@@ -1,6 +1,6 @@
 # Language controls during a meeting
 
-Status, 2026-12-04: selected first for 3.12.0 by Ian, alongside the Home shortcut correction. Planning only. [Release checklist](../releases/3.12.0.md) owns sequencing and [audit](../releases/3.12.0-planning-audit.md) owns findings. No app, provider or backend change has been made.
+Status, 2026-12-04: selected first for 3.12.0 by Ian, alongside the Home shortcut correction. Local implementation is in progress; the release checklist records tested slices and open acceptance. [Release checklist](../releases/3.12.0.md) owns sequencing and [audit](../releases/3.12.0-planning-audit.md) owns findings. The initial provider/local experiment and RF1/LG1 implementation are recorded in the release checkpoint.
 
 ## Outcome
 
@@ -35,7 +35,7 @@ Use RF1's initial five-second PCM queue and five-second cloud drain budget, with
 
 ### LG1: manual in-call language control
 
-- Keep a native language menu available before and during recording, including paused meetings. Reuse `MeetingLanguagePicker`/its mobile equivalent and shared control tokens. Show the applied language and a separate pending state while a change is being prepared. Stop remains available.
+- Keep a native language menu available before and during recording, including paused meetings. Use the shared `TranscriptionLanguageControl` in place of the former platform pickers, with shared control tokens. Show the applied language and a separate pending state while a change is being prepared. Stop remains available.
 - Route changes through one AppState operation. Separate requested and applied language, recording generation and operation identity. Duplicate selections are no-ops; serialize requests and fence stale completions. Disable another selection during a committed transition, with readable status rather than an unbounded request queue.
 - Prepare the destination before disturbing the active engine. Preserve meeting ID, recording clock, notes, saved transcript, source offsets, confirmed speaker names, privacy choice and usage root. Language changes do not create a new meeting or bill a second recording interval.
 - Cloud ordering is **break-before-make**: preflight credentials/configuration while the old engine runs, establish the cut described below, drain/close the old socket, open the replacement, then commit the selection after it connects. Preflight failure retains the live old engine; failure after the cut can only restore its configuration in a new connection, not retain the closed socket. Coordinate with health recovery, speaker restoration and Stop; do not create a second reconnect owner. Audio arriving during the transition needs a bounded handoff queue with an explicit overflow/failure policy, not silent dropping or duplicate replay. Use RF1's proposed bounds, adjusted only with LG0 evidence before implementation review.
@@ -66,7 +66,7 @@ Use RF1's initial five-second PCM queue and five-second cloud drain budget, with
 
 ## Acceptance and implementation evidence
 
-All pending. These are expected checks, not results.
+The checklist records completed focused checks. The table below remains the full acceptance contract, including gates not yet run.
 
 | Case | Required outcome |
 |---|---|

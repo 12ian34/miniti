@@ -623,6 +623,155 @@ final class AudioTransportEvidence: @unchecked Sendable {
     var snapshot: Snapshot { lock.lock(); defer { lock.unlock() }; return value }
 }
 
+/// Capture time survives buffering and connection replacement. The meeting clock excludes pause.
+nonisolated struct CapturedPCMFrame: Sendable {
+    let data: Data
+    let captureTime: TimeInterval
+    let meetingTime: TimeInterval
+}
+
+/// Latest five seconds, including silence for a capture discontinuity. Dropped prefixes
+/// move the replacement's clock anchor; submitted frames never enter this buffer.
+nonisolated struct PCMTransitionBuffer {
+    let bytesPerSecond: Int
+    var frames: [CapturedPCMFrame] = []
+    private(set) var bytes = 0
+    private(set) var droppedBytes = 0
+    mutating func append(_ frame: CapturedPCMFrame) {
+        guard !frame.data.isEmpty, frame.meetingTime.isFinite, frame.captureTime.isFinite else { return }
+        let limit = bytesPerSecond * 5
+        if let previous = frames.last {
+            let end = previous.meetingTime + Double(previous.data.count) / Double(bytesPerSecond)
+            let gap = frame.meetingTime - end
+            if gap > 1.0 / 16000 {
+                let alignment = bytesPerSecond / 16000
+                let gapBytes = Int((gap * 16000).rounded()) * alignment
+                if gapBytes >= limit {
+                    droppedBytes += bytes + gapBytes
+                    frames.removeAll(keepingCapacity: true); bytes = 0
+                } else {
+                    frames.append(CapturedPCMFrame(data: Data(count: gapBytes),
+                        captureTime: previous.captureTime + Double(previous.data.count) / Double(bytesPerSecond), meetingTime: end))
+                    bytes += gapBytes
+                }
+            }
+        }
+        frames.append(frame); bytes += frame.data.count
+        while bytes > limit, !frames.isEmpty {
+            let first = frames.removeFirst()
+            bytes -= first.data.count; droppedBytes += first.data.count
+        }
+    }
+}
+
+/// One in-flight socket send and a bounded pending FIFO. A generation change abandons
+/// uncertain submitted packets; they are never retried on a different connection.
+nonisolated final class BoundedPCMSender: @unchecked Sendable {
+    typealias Completion = @Sendable () -> Void
+    typealias Send = @Sendable (Data, @escaping Completion) -> Void
+    struct Snapshot: Sendable {
+        var queuedBytes: Int
+        var activeBytes: Int
+        var droppedBytes: Int
+        var oldestAge: TimeInterval
+        var isDrained: Bool { queuedBytes == 0 && activeBytes == 0 }
+    }
+    private let lock = NSLock()
+    private var generation: UInt64 = 0
+    private var limit = 0
+    private var accepting = false
+    private var pending: [(CapturedPCMFrame, TimeInterval)] = []
+    private var pendingBytes = 0
+    private var activeBytes = 0
+    private var activeSince: TimeInterval?
+    private var droppedBytes = 0
+    private var send: Send?
+    private var overflow: (@Sendable () -> Void)?
+    private var reportedOverflow = false
+
+    func begin(limit: Int, send: @escaping Send, overflow: @escaping @Sendable () -> Void) {
+        lock.lock(); defer { lock.unlock() }
+        generation &+= 1
+        self.limit = limit
+        self.send = send
+        self.overflow = overflow
+        accepting = true
+        pending.removeAll(keepingCapacity: true)
+        pendingBytes = 0; activeBytes = 0; droppedBytes = 0
+        activeSince = nil; reportedOverflow = false
+    }
+
+    @discardableResult func enqueue(_ data: Data, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        enqueue(CapturedPCMFrame(data: data, captureTime: now, meetingTime: now), now: now)
+    }
+
+    @discardableResult func enqueue(_ frame: CapturedPCMFrame, now: TimeInterval = ProcessInfo.processInfo.systemUptime) -> Bool {
+        let data = frame.data
+        guard !data.isEmpty else { return true }
+        lock.lock()
+        guard accepting else {
+            if reportedOverflow { droppedBytes += data.count }
+            lock.unlock(); return false
+        }
+        guard pendingBytes + activeBytes + data.count <= limit else {
+            droppedBytes += data.count
+            accepting = false // Do not compress a dropped interval by sending later packets.
+            let report = reportedOverflow ? nil : overflow
+            reportedOverflow = true
+            lock.unlock()
+            report?()
+            return false
+        }
+        pending.append((frame, now)); pendingBytes += data.count
+        let work = takeNextLocked()
+        lock.unlock()
+        dispatch(work)
+        return true
+    }
+
+    /// Reserving the active send owns it for the old generation, even if completion is uncertain.
+    func takeUnsubmitted() -> [CapturedPCMFrame] {
+        lock.lock(); defer { lock.unlock() }
+        accepting = false
+        let frames = pending.map { $0.0 }
+        pending.removeAll(keepingCapacity: true); pendingBytes = 0
+        return frames
+    }
+    func stopAccepting() { lock.lock(); accepting = false; lock.unlock() }
+    func cancel() {
+        lock.lock(); defer { lock.unlock() }
+        generation &+= 1; accepting = false
+        pending.removeAll(); pendingBytes = 0; activeBytes = 0; activeSince = nil
+        send = nil; overflow = nil
+    }
+    var snapshot: Snapshot {
+        lock.lock(); defer { lock.unlock() }
+        let first = activeSince ?? pending.first?.1
+        return Snapshot(queuedBytes: pendingBytes, activeBytes: activeBytes, droppedBytes: droppedBytes,
+                        oldestAge: first.map { max(0, ProcessInfo.processInfo.systemUptime - $0) } ?? 0)
+    }
+    private typealias Work = (Data, UInt64, Send)
+    private func takeNextLocked() -> Work? {
+        guard activeBytes == 0, !pending.isEmpty, let send else { return nil }
+        let (frame, time) = pending.removeFirst()
+        let data = frame.data
+        pendingBytes -= data.count; activeBytes = data.count; activeSince = time
+        return (data, generation, send)
+    }
+    private func dispatch(_ work: Work?) {
+        guard let (data, token, send) = work else { return }
+        send(data) { [weak self] in
+            guard let self else { return }
+            self.lock.lock()
+            guard token == self.generation else { self.lock.unlock(); return }
+            self.activeBytes = 0; self.activeSince = nil
+            let next = self.takeNextLocked()
+            self.lock.unlock()
+            self.dispatch(next)
+        }
+    }
+}
+
 @MainActor
 final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDelegate, @unchecked Sendable {
     /// Seams for tests: a `URLProtocol`-backed configuration can refuse or drop the WebSocket
@@ -630,10 +779,60 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
     var sessionConfiguration: URLSessionConfiguration = .default
     var endpointURL = URL(string: "wss://api.deepgram.com/v1/listen")!
     var socketStarter: (URLSessionWebSocketTask) -> Void = { $0.resume() }
+    nonisolated(unsafe) var socketSend: @Sendable (URLSessionWebSocketTask, Data, @escaping @Sendable (Error?) -> Void) -> Void = { task, data, completion in
+        task.send(.data(data), completionHandler: completion)
+    }
 
     /// Controlled drain seam; production uses the active socket or local recognizer.
     var finalDrainOperation: (@MainActor () async -> Void)?
-    var finalDrainDuration: Duration = .milliseconds(800)
+    var finalDrainDuration: Duration = .seconds(5)
+    var localFinalDeliveryDuration: Duration = .milliseconds(800)
+    private(set) var lastFinalizationComplete = true
+    private var receivedTerminalMetadata = false
+    nonisolated let pcmSender = BoundedPCMSender()
+    private let audioRouteLock = NSRecursiveLock()
+    nonisolated(unsafe) private var handoffBuffer: PCMTransitionBuffer?
+    nonisolated(unsafe) private var expectedAudioTime: TimeInterval?
+    nonisolated(unsafe) var audioWillSubmit: (@Sendable (Data) -> Void)?
+    @Published private(set) var audioLossDetected = false
+
+    func beginAudioHandoff(bytesPerSecond: Int) {
+        audioRouteLock.lock(); defer { audioRouteLock.unlock() }
+        guard handoffBuffer == nil else { return }
+        var buffer = PCMTransitionBuffer(bytesPerSecond: bytesPerSecond)
+        for frame in pcmSender.takeUnsubmitted() { buffer.append(frame) }
+        handoffBuffer = buffer
+    }
+    private var handoffHasDroppedAudio: Bool {
+        audioRouteLock.lock(); defer { audioRouteLock.unlock() }
+        return (handoffBuffer?.droppedBytes ?? 0) > 0
+    }
+    var firstHandoffFrame: CapturedPCMFrame? {
+        audioRouteLock.lock(); defer { audioRouteLock.unlock() }
+        return handoffBuffer?.frames.first
+    }
+    @discardableResult func finishAudioHandoff(prepare: (CapturedPCMFrame) -> Void) -> Bool {
+        audioRouteLock.lock(); defer { audioRouteLock.unlock() }
+        guard _sendConnected, let buffer = handoffBuffer, let first = buffer.frames.first else { return false }
+        prepare(first)
+        if buffer.droppedBytes > 0 { audioLossDetected = true }
+        handoffBuffer = nil
+        expectedAudioTime = nil
+        for frame in buffer.frames { sendCapturedAudio(frame) }
+        return true
+    }
+    func cancelAudioHandoff() {
+        audioRouteLock.lock(); defer { audioRouteLock.unlock() }
+        if let buffer = handoffBuffer, buffer.bytes > 0 || buffer.droppedBytes > 0 { audioLossDetected = true }
+        handoffBuffer = nil
+    }
+    /// Ending-grace has its own explicit timeline adjustment, so do not pad that pause again.
+    func skipCapturePause() {
+        audioRouteLock.lock(); defer { audioRouteLock.unlock() }
+        expectedAudioTime = nil
+    }
+    func resetAudioLoss() { audioLossDetected = false }
+
     var localFinishOperation: (@MainActor () async -> Void)?
     // POC: 17.5 min of Nemotron audio decoded in 16 s on M5 Pro, 47 ms p95
     // per 1.12 s live chunk. Allow 30 s for queued decode/tail, then 0.8 s for
@@ -999,6 +1198,8 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
         urlSession = URLSession(configuration: sessionConfiguration, delegate: self, delegateQueue: OperationQueue.main)
         webSocketTask = urlSession?.webSocketTask(with: request)
         connectionGeneration &+= 1
+        receivedTerminalMetadata = false
+        lastFinalizationComplete = false
         transportEvidence.reset(generation: connectionGeneration)
         let generation = connectionGeneration
         initialConnectionTimeout?.cancel()
@@ -1046,6 +1247,8 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
         resetSessionCounters()
         error = nil
         connectionGeneration &+= 1
+        receivedTerminalMetadata = false
+        lastFinalizationComplete = false
         transportEvidence.reset(generation: connectionGeneration)
         let generation = connectionGeneration
         _localMultichannel = multichannel
@@ -1085,6 +1288,7 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
     /// when nobody takes the socket over it must call `disconnect()` itself.
     func gracefulDisconnect(leaveOpenIfCancelled: Bool = false) async {
         _sendConnected = false
+        pcmSender.stopAccepting()
         stopKeepAlive()
         let generation = connectionGeneration
         let session = _localSession
@@ -1096,13 +1300,20 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
         activeDrains += 1
         defer { activeDrains -= 1 }
         let finishDeadline = ContinuousClock.now.advanced(by: localFinishTimeout)
-        let hardDeadline = isLocal ? finishDeadline.advanced(by: finalDrainDuration) : ContinuousClock.now.advanced(by: finalDrainDuration)
+        let hardDeadline = isLocal ? finishDeadline.advanced(by: localFinalDeliveryDuration) : ContinuousClock.now.advanced(by: finalDrainDuration)
         var finishedAt: ContinuousClock.Instant?
         let flush = Task { @MainActor in
             if let localFinish { await localFinish() }
             else if let session { await session.finish() }
             else if let operation { await operation() }
-            else if let socket { try? await socket.send(.string(#"{"type":"CloseStream"}"#)) }
+            else if let socket {
+                while !self.pcmSender.snapshot.isDrained, ContinuousClock.now < hardDeadline, !Task.isCancelled {
+                    try? await Task.sleep(for: .milliseconds(10))
+                }
+                guard generation == self.connectionGeneration, !Task.isCancelled,
+                      self.pcmSender.snapshot.isDrained else { return }
+                try? await socket.send(.string(#"{"type":"CloseStream"}"#))
+            }
             finishedAt = .now
         }
         defer { flush.cancel() }
@@ -1110,9 +1321,10 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
         // instead of dropping the second source as soon as that first final arrives.
         while ContinuousClock.now < hardDeadline {
             if isLocal {
-                if let finishedAt, ContinuousClock.now >= finishedAt.advanced(by: finalDrainDuration) { break }
+                if let finishedAt, ContinuousClock.now >= finishedAt.advanced(by: localFinalDeliveryDuration) { break }
                 if finishedAt == nil, ContinuousClock.now >= finishDeadline { break }
             }
+            if !isLocal, receivedTerminalMetadata, pcmSender.snapshot.isDrained { break }
             guard generation == connectionGeneration else { return }
             if Task.isCancelled { if leaveOpenIfCancelled { return }; break }
             do { try await Task.sleep(for: .milliseconds(25)) } catch { if leaveOpenIfCancelled { return }; break }
@@ -1121,10 +1333,18 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
         // The bound can pass while the main actor is busy, and the caller can be cancelled (Stop
         // taking the socket over) before this resumes. Cancellation wins over the expired bound.
         if leaveOpenIfCancelled, Task.isCancelled { return }
+        lastFinalizationComplete = isLocal ? finishedAt != nil : receivedTerminalMetadata && pcmSender.snapshot.isDrained
+        if !lastFinalizationComplete { DebugLogger.shared.log(.deepgram, "Final transcription drain incomplete at deadline") }
         disconnect()
     }
 
     func disconnect() {
+        skipCapturePause()
+        let backlog = pcmSender.snapshot
+        if backlog.queuedBytes > 0 || backlog.droppedBytes > 0 {
+            DebugLogger.shared.log(.deepgram, "PCM backlog at close: queuedBytes=\(backlog.queuedBytes), activeBytes=\(backlog.activeBytes), droppedBytes=\(backlog.droppedBytes)")
+        }
+        pcmSender.cancel()
         initialConnectionTimeout?.cancel(); initialConnectionTimeout = nil
         connectionGeneration &+= 1
         let mbSent = Double(audioBytesSent) / (1024.0 * 1024.0)
@@ -1257,29 +1477,110 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
     }
 
     nonisolated func sendAudio(_ data: Data) {
-        // Use nonisolated refs to avoid creating a Task { @MainActor } per audio
-        // buffer (~4/sec). URLSessionWebSocketTask.send is thread-safe.
-        let evidenceGeneration = transportEvidence.attempt(connected: _sendConnected, local: _localSession != nil)
-        guard _sendConnected else { return }
-        if let session = _localSession {
-            if _socketAudioStartPending {
-                _socketAudioStartPending = false
-                _onDeviceTimeline?.markSocketStart()
+        let now = ProcessInfo.processInfo.systemUptime
+        sendCapturedAudio(CapturedPCMFrame(data: data, captureTime: now, meetingTime: now))
+    }
+
+    nonisolated func sendCapturedAudio(_ frame: CapturedPCMFrame) {
+        audioRouteLock.lock(); defer { audioRouteLock.unlock() }
+        if handoffBuffer != nil {
+            let droppedBefore = handoffBuffer?.droppedBytes ?? 0
+            handoffBuffer?.append(frame)
+            if droppedBefore == 0, (handoffBuffer?.droppedBytes ?? 0) > 0 {
+                Task { @MainActor [weak self] in
+                    guard let self else { return }
+                    if self.handoffHasDroppedAudio { self.audioLossDetected = true }
+                }
             }
-            audioPacketsSent += 1
-            audioBytesSent += data.count
-            session.ingest(data, multichannel: _localMultichannel, monoSource: _localMonoSource)
             return
         }
-        guard let task = _sendTask else { return }
+        let generation = transportEvidence.attempt(connected: _sendConnected, local: _localSession != nil)
+        guard _sendConnected, frame.meetingTime.isFinite, frame.captureTime.isFinite else { return }
+        let rate = _localSession != nil ? (_localMultichannel ? 64000 : 32000) : Int(socketBytesPerSecond)
+        let duration = Double(frame.data.count) / Double(rate)
+        let gap = frame.meetingTime - (expectedAudioTime ?? frame.meetingTime)
+        if gap > 0, gap + duration >= 5 {
+            // A long interruption cannot be compressed into an existing provider clock.
+            // Retire it through the same recovery owner, retaining only unsubmitted frames.
+            var buffer = PCMTransitionBuffer(bytesPerSecond: rate)
+            for pending in pcmSender.takeUnsubmitted() { buffer.append(pending) }
+            buffer.append(frame)
+            handoffBuffer = buffer
+            _sendConnected = false
+            Task { @MainActor [weak self] in
+                guard let self, self.connectionGeneration == generation else { return }
+                self.isConnected = false
+                self.connectionState = .error
+            }
+            return
+        }
+        if gap > 1.0 / 16000 {
+            let frames = Int((gap * 16000).rounded())
+            let padding = CapturedPCMFrame(data: Data(count: frames * (rate / 16000)),
+                captureTime: frame.captureTime - gap, meetingTime: expectedAudioTime ?? frame.meetingTime)
+            submitCapturedFrame(padding)
+            expectedAudioTime = padding.meetingTime + Double(padding.data.count) / Double(rate)
+        }
+        if gap < -1.0 / 16000 {
+            let trim = min(frame.data.count, Int((-gap * 16000).rounded()) * (rate / 16000))
+            guard trim < frame.data.count else { return }
+            let retained = CapturedPCMFrame(data: Data(frame.data.dropFirst(trim)),
+                captureTime: frame.captureTime + Double(trim) / Double(rate),
+                meetingTime: frame.meetingTime + Double(trim) / Double(rate))
+            submitCapturedFrame(retained)
+            expectedAudioTime = (expectedAudioTime ?? retained.meetingTime) + Double(retained.data.count) / Double(rate)
+            return
+        }
+        submitCapturedFrame(frame)
+        expectedAudioTime = (expectedAudioTime ?? frame.meetingTime) + duration
+    }
+
+    nonisolated private func submitCapturedFrame(_ frame: CapturedPCMFrame) {
+        if let session = _localSession {
+            prepareAudioSubmission(frame.data)
+            audioPacketsSent += 1
+            audioBytesSent += frame.data.count
+            session.ingest(frame.data, multichannel: _localMultichannel, monoSource: _localMonoSource)
+        } else {
+            pcmSender.enqueue(frame)
+        }
+    }
+
+    nonisolated private func prepareAudioSubmission(_ data: Data) {
+        audioWillSubmit?(data)
         if _socketAudioStartPending {
             _socketAudioStartPending = false
             _onDeviceTimeline?.markSocketStart()
         }
+    }
+
+    private func startPCMSender(for task: URLSessionWebSocketTask) {
+        let generation = connectionGeneration
+        pcmSender.begin(limit: Int(socketBytesPerSecond * 5), send: { [weak self] data, completion in
+            guard let self else { completion(); return }
+            self.submitCloudPCM(data, task: task, evidenceGeneration: generation, completion: completion)
+        }, overflow: { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self, self.connectionGeneration == generation else { return }
+                self.audioSendErrors += 1
+                self.audioLossDetected = true
+                self.error = NSError(domain: "miniti.transcription", code: 1,
+                                     userInfo: [NSLocalizedDescriptionKey: "Transcription fell behind. Some audio could not be sent."])
+                self.isConnected = false
+                self._sendConnected = false
+                self.connectionState = .error
+            }
+        })
+    }
+
+    nonisolated private func submitCloudPCM(_ data: Data, task: URLSessionWebSocketTask,
+                                            evidenceGeneration: UInt64, completion: @escaping @Sendable () -> Void) {
+        prepareAudioSubmission(data)
         audioPacketsSent += 1
         audioBytesSent += data.count
         socketAudioSecondsSent += Double(data.count) / socketBytesPerSecond
-        task.send(.data(data)) { [weak self] error in
+        socketSend(task, data) { [weak self] error in
+            defer { completion() }
             if let error {
                 Task { @MainActor in
                     guard let self, self.isConnected, self.webSocketTask === task,
@@ -1320,6 +1621,7 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
     enum BackgroundParseResult: Sendable {
         case transcript(ProcessedTranscript)
         case speechStarted
+        case terminalMetadata
         case ignored
         case warning(String)
     }
@@ -1438,6 +1740,8 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
     ) -> BackgroundParseResult {
         guard let data = json.data(using: .utf8) else { return .ignored }
         if isSpeechStartedMessage(json) { return .speechStarted }
+        if let envelope = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+           envelope["type"] as? String == "Metadata" { return .terminalMetadata }
         let response: DeepgramResponse
         do {
             response = try JSONDecoder().decode(DeepgramResponse.self, from: data)
@@ -1662,10 +1966,19 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
         )
     }
 
+    #if MINITI_TEST_HOST
+    func receiveSocketJSONForTesting(_ json: String) {
+        applyBackgroundParseResult(Self.processTranscriptJSON(json, isMultichannel: isMultichannel,
+            monoSource: monoSource, segmentationState: .init(), identityState: speakerIdentityState))
+    }
+    #endif
+
     private func applyBackgroundParseResult(_ result: BackgroundParseResult) {
         switch result {
         case .ignored:
             return
+        case .terminalMetadata:
+            receivedTerminalMetadata = true
         case .speechStarted:
             lastSpeechStartedAt = CFAbsoluteTimeGetCurrent()
             speechStartedEventCount += 1
@@ -1962,6 +2275,7 @@ extension DeepgramService {
             guard let self, webSocketTask == self.webSocketTask, self.connectionState == .connecting else { return }
             self.initialConnectionTimeout?.cancel(); self.initialConnectionTimeout = nil
             self.isConnected = true
+            self.startPCMSender(for: webSocketTask)
             self._sendConnected = true
             self._sendTask = webSocketTask
             self.connectionState = .connected

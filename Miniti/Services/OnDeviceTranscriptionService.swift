@@ -328,6 +328,7 @@ final class OnDeviceTranscriptionService: ObservableObject {
     func waitUntilReady(forLanguageCode code: String, timeout: TimeInterval) async -> Bool {
         let deadline = Date().addingTimeInterval(timeout)
         while Date() < deadline {
+            if Task.isCancelled { return false }
             if isReady(forLanguageCode: code) { return true }
             if case .failed = status { return false }
             if !isPreparing(forLanguageCode: code) { return isReady(forLanguageCode: code) }
@@ -410,6 +411,17 @@ final class OnDeviceTranscriptionService: ObservableObject {
         }
     }
 
+    /// A completed/cancelled language transition releases the unused family. Active workers
+    /// retain their own handles; this never changes the recognizer underneath an utterance.
+    func retainPreparedFamily(languageCode: String) {
+        let family = OnDeviceTranscriptionSupport.family(forCode: languageCode)
+        if let preparingFamily, preparingFamily != family {
+            prepareTask?.cancel(); prepareTask = nil; self.preparingFamily = nil
+        }
+        shared = shared.filter { $0.key == family }
+        if shared[family] != nil { loadedFamily = family; status = .ready }
+    }
+
     /// Drop loaded models (setting switched off). An active session keeps its managers.
     func unload() {
         prepareTask?.cancel()
@@ -472,7 +484,8 @@ final class OnDeviceTranscriptionService: ObservableObject {
     }
 
     /// The session has been finished or abandoned by `DeepgramService`.
-    func noteSessionEnded() {
+    func noteSessionEnded(expectedID: UUID? = nil) {
+        if let expectedID, activeSession?.id != expectedID { return }
         activeSession = nil
     }
 

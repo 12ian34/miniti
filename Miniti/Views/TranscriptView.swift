@@ -7,6 +7,47 @@ private let transcriptViewPerformanceLog = OSLog(
     category: .pointsOfInterest
 )
 
+/// The applied engine selection, shared by Home and active/paused meetings.
+struct TranscriptionLanguageControl: View {
+    @EnvironmentObject var appState: AppState
+    var compact = false
+    private var selected: TranscriptionLanguage {
+        TranscriptionLanguage(rawValue: appState.meetingLanguage) ?? .english
+    }
+    var body: some View {
+        VStack(alignment: .leading, spacing: MinitiDesignSystem.Spacing.compact) {
+            Menu {
+                ForEach(TranscriptionLanguage.allCases, id: \.self) { language in
+                    Button {
+                        appState.requestTranscriptionLanguage(language.rawValue)
+                    } label: {
+                        if language == selected { Label(language.displayName, systemImage: "checkmark") }
+                        else { Text(language.displayName) }
+                    }
+                }
+            } label: {
+                MinitiControlLabel(role: .secondary) {
+                    HStack(spacing: MinitiDesignSystem.Spacing.compact) {
+                        Text(compact ? selected.rawValue.uppercased() : selected.displayName)
+                        Image(systemName: "chevron.down")
+                    }
+                }
+            }
+            .buttonStyle(.plain)
+            .disabled(!appState.canChangeTranscriptionLanguage)
+            .accessibilityLabel("Transcription language")
+            .accessibilityValue(selected.englishName)
+            .help("Change transcription and future summary language. Existing text is kept. On-device languages may need a model download.")
+            if let status = appState.languageChangeStatus {
+                Text(status).font(.caption).foregroundStyle(ColorPalette.Text.secondary)
+                if appState.canCancelLanguageChange {
+                    Button("Cancel", action: appState.cancelLanguagePreparation).font(.caption)
+                }
+            }
+        }
+    }
+}
+
 #if os(macOS)
 enum LiveTranscriptDocumentMutation {
     static func localizedReplacement(

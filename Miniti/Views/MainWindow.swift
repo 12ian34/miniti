@@ -1264,7 +1264,7 @@ struct TerminalSidebar: View {
                         systemIcon: "house.fill",
                         label: "home",
                         isSelected: selectedMeetingID == nil && !showTraining && !showHistory,
-                        shortcut: "⌘N"
+                        shortcut: "⌘H"
                     ) {
                         showTraining = false
                         showHistory = false

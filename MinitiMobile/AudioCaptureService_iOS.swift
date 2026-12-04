@@ -36,6 +36,7 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
     #endif
     
     nonisolated(unsafe) var onAudioBuffer: (@Sendable (Data) -> Void)?
+    nonisolated(unsafe) var onTimedAudioBuffer: (@Sendable (Data, TimeInterval) -> Void)?
     
     private let targetSampleRate: Double = 16000
     private let targetChannels: AVAudioChannelCount = 1
@@ -149,7 +150,7 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
         var activeConverter: AVAudioConverter?
         var activeInputSampleRate: Double = 0
         var activeInputChannels: AVAudioChannelCount = 0
-        inputNode.installTap(onBus: 0, bufferSize: 4096, format: nil) { [weak self] buffer, _ in
+        inputNode.installTap(onBus: 0, bufferSize: 4096, format: nil) { [weak self] buffer, captureTime in
             guard let self else { return }
             let inFormat = buffer.format
             if activeConverter == nil ||
@@ -171,7 +172,7 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
                 converter: converter,
                 outputFormat: outputFormat,
                 targetRate: targetRate,
-                callback: onBuffer
+                captureTime: captureTime, callback: onBuffer
             )
         }
         
@@ -398,7 +399,7 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
     
     nonisolated(unsafe) private var lastMicLevelUpdate: CFAbsoluteTime = 0
     
-    nonisolated private func processAudioBuffer(_ buffer: AVAudioPCMBuffer, converter: AVAudioConverter, outputFormat: AVAudioFormat, targetRate: Double, callback: (@Sendable (Data) -> Void)?) {
+    nonisolated private func processAudioBuffer(_ buffer: AVAudioPCMBuffer, converter: AVAudioConverter, outputFormat: AVAudioFormat, targetRate: Double, captureTime: AVAudioTime, callback: (@Sendable (Data) -> Void)?) {
         let frameCount = AVAudioFrameCount(targetRate * Double(buffer.frameLength) / buffer.format.sampleRate)
         
         guard let outputBuffer = AVAudioPCMBuffer(pcmFormat: outputFormat, frameCapacity: frameCount) else { return }
@@ -435,6 +436,8 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
         let data = Data(bytes: micPtr, count: micSamples * 2)
         if !data.isEmpty { deliveryLock.lock(); lastDeliveryAt = now; deliveryLock.unlock() }
         callback?(data)
+        let start = captureTime.isHostTimeValid ? AVAudioTime.seconds(forHostTime: captureTime.hostTime) : ProcessInfo.processInfo.systemUptime - Double(micSamples) / targetRate
+        onTimedAudioBuffer?(data, start)
     }
     
     /// RMS level calculation using vDSP (vectorized)

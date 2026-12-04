@@ -164,6 +164,13 @@ struct MeetingView_iOS: View {
                 PostMeetingReviewCard_iOS()
             }
 
+            HStack {
+                TranscriptionLanguageControl(compact: true)
+                    .accessibilityIdentifier("recording.language")
+                Spacer(minLength: 0)
+            }
+            .padding(.horizontal, MinitiDesignSystem.Spacing.comfortable)
+
             sectionPicker
 
             Group {
@@ -929,7 +936,7 @@ struct ReadyStateView_iOS: View {
                     .foregroundStyle(ColorPalette.Accent.blue)
                 }
             } else {
-                MeetingLanguagePicker_iOS(language: $appState.meetingLanguage)
+                TranscriptionLanguageControl()
                     .accessibilityIdentifier("home.language")
                 Button {
                     if !appState.isStartingMeeting {
@@ -1576,51 +1583,6 @@ struct CompactWaveform_iOS: View {
 }
 
 // MARK: - Language Picker (iOS)
-
-struct MeetingLanguagePicker_iOS: View {
-    @Binding var language: String
-    
-    private var selectedLang: TranscriptionLanguage {
-        TranscriptionLanguage(rawValue: language) ?? .english
-    }
-    
-    var body: some View {
-        Menu {
-            ForEach(TranscriptionLanguage.allCases, id: \.self) { lang in
-                Button {
-                    language = lang.rawValue
-                } label: {
-                    HStack {
-                        Text(lang.displayName)
-                        if lang == selectedLang {
-                            Image(systemName: "checkmark")
-                        }
-                    }
-                }
-            }
-        } label: {
-            HStack(spacing: 6) {
-                Text(selectedLang.rawValue)
-                    .font(.system(size: 13, weight: .semibold, design: .default))
-                Text(selectedLang.displayName)
-                    .font(.system(size: 13, weight: .medium, design: .default))
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 9, weight: .semibold))
-            }
-            .foregroundStyle(ColorPalette.Text.secondary)
-            .padding(.horizontal, 14)
-            .padding(.vertical, 8)
-            .background(
-                Capsule()
-                    .fill(ColorPalette.Background.secondary)
-            )
-            .overlay(
-                Capsule()
-                    .stroke(ColorPalette.Border.primary, lineWidth: 1)
-            )
-        }
-    }
-}
 
 // MARK: - Google Calendar UI
 

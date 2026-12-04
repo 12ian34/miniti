@@ -705,7 +705,7 @@ struct ReadyStateView: View {
                     .focusable(false)
                 }
             } else {
-                MeetingLanguagePicker(language: $appState.meetingLanguage)
+                TranscriptionLanguageControl()
                     .accessibilityIdentifier("home.language")
                 Button(action: {
                     if !appState.isStartingMeeting {
@@ -1626,53 +1626,6 @@ struct APIStatusPill: View {
 }
 
 // MARK: - Home Screen Components
-
-struct MeetingLanguagePicker: View {
-    @Binding var language: String
-
-    private var selectedLang: TranscriptionLanguage {
-        TranscriptionLanguage(rawValue: language) ?? .english
-    }
-
-    var body: some View {
-        Menu {
-            ForEach(TranscriptionLanguage.allCases, id: \.self) { lang in
-                Button {
-                    language = lang.rawValue
-                } label: {
-                    HStack {
-                        Text(lang.displayName)
-                        if lang == selectedLang {
-                            Image(systemName: "checkmark")
-                        }
-                    }
-                }
-            }
-        } label: {
-            HStack(spacing: 6) {
-                Text(selectedLang.rawValue)
-                    .font(.system(size: 11, weight: .semibold, design: .default))
-                Text(selectedLang.displayName)
-                    .font(.system(size: 11, weight: .medium, design: .default))
-                Image(systemName: "chevron.down")
-                    .font(.system(size: 8, weight: .semibold))
-            }
-            .foregroundStyle(ColorPalette.Text.secondary)
-            .padding(.horizontal, 12)
-            .padding(.vertical, 6)
-            .background(
-                RoundedRectangle(cornerRadius: 6)
-                    .fill(ColorPalette.Background.secondary)
-            )
-            .overlay(
-                RoundedRectangle(cornerRadius: 6)
-                    .stroke(ColorPalette.Border.primary, lineWidth: 1)
-            )
-        }
-        .buttonStyle(.plain)
-        .focusable(false)
-    }
-}
 
 struct StatusCheckRow: View {
     let label: String
@@ -2691,21 +2644,8 @@ struct TerminalHeader: View {
                     ZonedOutButton()
                 }
 
-                if let lang = TranscriptionLanguage(rawValue: appState.meetingLanguage), lang != .english {
-                    HStack(spacing: 3) {
-                        Text(lang.flag)
-                            .font(.system(size: 11))
-                        Text(lang.rawValue.uppercased())
-                            .font(.system(size: 10, weight: .semibold, design: .default))
-                            .foregroundStyle(ColorPalette.Text.muted)
-                    }
-                    .padding(.horizontal, 6)
-                    .padding(.vertical, 3)
-                    .background(
-                        RoundedRectangle(cornerRadius: 3)
-                            .fill(ColorPalette.Background.tertiary)
-                    )
-                }
+                TranscriptionLanguageControl(compact: true)
+                    .accessibilityIdentifier("recording.language")
 
                 if let meeting = appState.currentMeeting, !meeting.attendees.isEmpty {
                     HStack(spacing: 3) {

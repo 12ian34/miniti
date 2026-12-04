@@ -433,22 +433,59 @@ final class CaptureFailureTests: XCTestCase {
     func testFailedMicDoesNotHoldSystemAudioAndRecoveryKeepsTheStereoChannels() {
         let service = AudioCaptureService(microphoneStart: {}, systemAudioStart: {})
         let packets = Packets()
-        service.deliverSystemPCM(pcm([101, 102]), multichannel: true, at: 100, callback: { packets.append($0) })
-        XCTAssertEqual(packets.all, [[0, 101, 0, 102]])
-        XCTAssertFalse(service.hasRecentCaptureBuffers(microphone: true, systemAudio: true, at: 100))
-        mic(service, [11, 12], at: 100.1, into: packets)
-        XCTAssertEqual(packets.all.last, [11, 0, 12, 0], "do not replay already-delivered system audio")
-        service.deliverSystemPCM(pcm([201, 202]), multichannel: true, at: 100.2, callback: { packets.append($0) })
-        XCTAssertEqual(packets.all.count, 2, "healthy mic clocks the combined stream")
-        mic(service, [21, 22], at: 100.3, into: packets)
-        XCTAssertEqual(packets.all.last, [21, 201, 22, 202])
-        XCTAssertTrue(service.hasRecentCaptureBuffers(microphone: true, systemAudio: true, at: 100.3))
-        // Mic callbacks disappear again, even though its engine might still say active.
-        service.deliverSystemPCM(pcm([301, 302]), multichannel: true, at: 103, callback: { packets.append($0) })
-        XCTAssertEqual(packets.all.last, [0, 301, 0, 302])
-        XCTAssertFalse(service.hasRecentCaptureBuffers(microphone: true, systemAudio: true, at: 103))
-        mic(service, [31, 32], at: 103.1, into: packets)
-        XCTAssertEqual(packets.all.last, [31, 0, 32, 0])
+        service.deliverSystemPCM(pcm(Array(repeating: 101, count: 320)), multichannel: true, at: 100,
+                                 callback: { packets.append($0) })
+        XCTAssertTrue(packets.all.isEmpty, "wait for a missing source only within the bounded grid window")
+        service.flushCaptureGridForTesting(at: 100.5)
+        XCTAssertEqual(packets.all.first, Array(repeating: [Int16(0), 101], count: 320).flatMap { $0 })
+        mic(service, Array(repeating: 11, count: 320), at: 100, into: packets)
+        XCTAssertEqual(service.captureGridCountersForTesting.late, 320, "late samples cannot replay over emitted silence")
+        service.deliverSystemPCM(pcm(Array(repeating: 201, count: 320)), multichannel: true, at: 100.5,
+                                 callback: { packets.append($0) })
+        mic(service, Array(repeating: 21, count: 320), at: 100.5, into: packets)
+        service.flushCaptureGridForTesting(at: 101)
+        XCTAssertEqual(packets.all.last, Array(repeating: [Int16(21), 201], count: 320).flatMap { $0 })
+        XCTAssertTrue(service.hasRecentCaptureBuffers(microphone: true, systemAudio: true, at: 100.5))
+        service.stopCapture()
+    }
+
+    func testSuspendedCaptureSchedulerDoesNotReplayAMinuteOfSilence() {
+        let capture = AudioCaptureService(microphoneStart: {}, systemAudioStart: {})
+        let packets = Packets()
+        let data = pcm([Int16](repeating: 100, count: 320))
+        capture.deliverSystemPCM(data, multichannel: true, at: 100, callback: { packets.append($0) })
+        capture.flushCaptureGridForTesting(at: 160)
+        XCTAssertLessThanOrEqual(packets.all.count, 25)
+        XCTAssertEqual(capture.captureGridCountersForTesting.schedulerGap, 952000)
+    }
+
+    func testHandoffRebasesSourceReaderWithoutErasingQueuedEvidence() {
+        let capture = AudioCaptureService(microphoneStart: {}, systemAudioStart: {})
+        capture.appendSourceSampleForTesting(startTime: 100, endTime: 101, micEnergy: 1000, sysEnergy: 0)
+        capture.appendSourceSampleForTesting(startTime: 101, endTime: 102, micEnergy: 0, sysEnergy: 1000)
+        capture.rebaseSourceTracking(to: 100)
+        XCTAssertEqual(capture.dominantSource(from: 0, to: 0.5), .mic)
+        capture.rebaseSourceTracking(to: 101)
+        XCTAssertEqual(capture.dominantSource(from: 0, to: 0.5), .system)
+    }
+
+    func testFrequentUndersupplyingMicNeverDropsSystemBlocks() {
+        let service = AudioCaptureService(microphoneStart: {}, systemAudioStart: {})
+        let packets = Packets()
+        for block in 0..<3_000 {
+            let time = 100 + Double(block) * 0.02
+            service.deliverSystemPCM(pcm(Array(repeating: Int16(block + 1), count: 320)), multichannel: true,
+                                     at: time, callback: { packets.append($0) })
+            mic(service, Array(repeating: 7, count: block < 500 || block >= 2_500 ? 320 : 80), at: time, into: packets)
+        }
+        XCTAssertEqual(service.captureGridCountersForTesting.micUnderflow, 2_000 * 240)
+        XCTAssertEqual(service.captureGridCountersForTesting.systemUnderflow, 0)
+        XCTAssertEqual(service.captureGridCountersForTesting.overflow, 0)
+        service.stopCapture()
+        let remote = packets.all.flatMap { packet in stride(from: 1, to: packet.count, by: 2).map { packet[$0] } }.filter { $0 != 0 }
+        XCTAssertEqual(remote.count, 3_000 * 320, "frequent mic callbacks must not hide system-ring loss")
+        let counts = remote.reduce(into: [Int16: Int]()) { $0[$1, default: 0] += 1 }
+        XCTAssertEqual(counts, Dictionary(uniqueKeysWithValues: (1...3_000).map { (Int16($0), 320) }))
     }
 
     func testFallbackRespectsSendingSuspensionAndMonoSessionsStayMono() {

@@ -323,4 +323,29 @@ final class MeetingSearchTests: XCTestCase {
         XCTAssertTrue(people.contains { $0.name == "Lena" && $0.source == .speaker })
         XCTAssertEqual(people.first?.token, "with:\"Sasha Petrov\"")
     }
+
+    /// Fixed workload shared by the 3.12 before/after runs. Timing is evidence,
+    /// not a flaky wall-clock assertion; result parity remains the hard gate.
+    @MainActor
+    func testHistoryScaleBenchmark() throws {
+        for count in [10, 100, 1_000] {
+            let meetings = (0..<count).map { index in
+                makeMeeting(title: "Project meeting \(index)", start: Self.now.addingTimeInterval(Double(-index * 3600)),
+                            transcript: (0..<20).map { "Agenda \($0): discuss the forecast, budget and next steps for project \(index)." })
+            }
+            let began = Date()
+            try context.save()
+            let saveMS = Date().timeIntervalSince(began) * 1_000
+            var times: [Double] = []
+            for _ in 0..<5 {
+                let start = Date()
+                let results = run("in:transcript forecast", meetings)
+                times.append(Date().timeIntervalSince(start) * 1_000)
+                XCTAssertEqual(results.count, count)
+                XCTAssertEqual(Set(results.map { $0.meeting.id }).count, count)
+            }
+            print("HP1 meetings=\(count) save_ms=\(saveMS) search_ms=\(times)")
+        }
+    }
+
 }

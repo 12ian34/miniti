@@ -1,5 +1,12 @@
 # Changelog
 
+### Unreleased - v3.12.0
+
+- new: change transcription language during a meeting without starting a new recording. (macOS and iOS)
+- fix: system audio is no longer lost when microphone buffers arrive too slowly. (macOS)
+- fix: a warning appears when a slow connection loses audio or the final transcription cannot finish. (macOS and iOS)
+- fix: the home shortcut hint now shows ⌘H. (macOS)
+
 ### 2026-11-17 - v3.11.0
 
 - improvement: (macOS and iOS) free accounts get 100 docs lookups a month, shared across devices
