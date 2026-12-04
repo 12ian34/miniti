@@ -72,8 +72,11 @@ nonisolated struct CaptureSampleGrid: Sendable {
                 positions[slot] = position
             }
         }
-        func covers(_ range: Range<Int>) -> Bool {
-            range.allSatisfy { positions[$0 % CaptureSampleGrid.capacity] == $0 }
+        func settled(_ range: Range<Int>) -> Bool {
+            // Ordered callbacks cannot fill a hole behind the source watermark.
+            // Clock slips are counted/zero-filled immediately once both sources
+            // pass the block, rather than waiting 500 ms for an impossible sample.
+            (nextExpected ?? Int.min) >= range.upperBound
         }
         func sample(_ position: Int) -> Int16? {
             let slot = position % CaptureSampleGrid.capacity
@@ -114,7 +117,7 @@ nonisolated struct CaptureSampleGrid: Sendable {
             let count = min(Self.blockFrames, end - emitted)
             if count < Self.blockFrames && !finishing { break }
             let range = emitted..<(emitted + count)
-            let complete = mic.covers(range) && system.covers(range)
+            let complete = mic.settled(range) && system.settled(range)
             guard finishing || complete || now - (anchor + Double(emitted) / Double(Self.rate)) >= 0.5 - 0.000_001 else { break }
             var data = Data(count: count * 4)
             var micSquare: Double = 0
@@ -2514,7 +2517,7 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
             let ringNow = currentGridSampleCount()
             DebugLogger.shared.log(
                 .audio,
-                "Mic heartbeat: buffers=\(micBufferCount), level=\(String(format: "%.5f", level)), frames=\(micSamples), sys(cb=\(sysCallbackCount), nonSilent=\(sysNonSilentCallbacks)), gridQueued=\(ringNow)"
+                "Mic heartbeat: buffers=\(micBufferCount), level=\(String(format: "%.5f", level)), frames=\(micSamples), timestampMaxUs=\(Int(converter.maximumTimestampDeviation * 1_000_000)), converterResets=\(converter.discontinuityResets), sys(cb=\(sysCallbackCount), nonSilent=\(sysNonSilentCallbacks)), gridQueued=\(ringNow)"
             )
         }
         

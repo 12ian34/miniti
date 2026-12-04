@@ -9,12 +9,20 @@ nonisolated final class MicrophonePCMConverter: @unchecked Sendable {
     private var converter: AVAudioConverter?
     private var expectedInputStart: TimeInterval?
     private var nextOutputStart: TimeInterval?
+    private(set) var maximumTimestampDeviation: TimeInterval = 0
+    private(set) var discontinuityResets = 0
+    // Timestamp noise below 2 ms slews the output clock, retaining converter history.
+    // Larger capture gaps still establish a fresh epoch and remain visible downstream.
+    static let discontinuityThreshold: TimeInterval = 0.002
 
     init(outputFormat: AVAudioFormat) { self.outputFormat = outputFormat }
 
     func convert(_ input: AVAudioPCMBuffer, captureStart: TimeInterval) -> (buffer: AVAudioPCMBuffer, captureStart: TimeInterval)? {
         guard input.frameLength > 0, captureStart.isFinite else { return nil }
-        let discontinuity = expectedInputStart.map { abs(captureStart - $0) > max(2 / input.format.sampleRate, 1 / outputFormat.sampleRate) } ?? false
+        let deviation = expectedInputStart.map { abs(captureStart - $0) } ?? 0
+        maximumTimestampDeviation = max(maximumTimestampDeviation, deviation)
+        let discontinuity = deviation > Self.discontinuityThreshold
+        if discontinuity { discontinuityResets += 1 }
         if converter?.inputFormat != input.format || discontinuity {
             converter = AVAudioConverter(from: input.format, to: outputFormat)
             converter?.primeMethod = .none

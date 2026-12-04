@@ -449,6 +449,31 @@ final class CaptureFailureTests: XCTestCase {
         service.stopCapture()
     }
 
+    func testDeviceClockDriftSettlesHolesWithoutWaitingForMissingSamples() {
+        for ppm in [5.84, 20, 50, -50] {
+            var grid = CaptureSampleGrid()
+            let samples = [Int16](repeating: 1234, count: 320)
+            var maximumLatency = 0.0
+            var blocks = 0
+            for index in 0..<3000 {
+                let start = 100 + Double(index) * 0.02 * (1 + ppm * 0.000001)
+                let arrival = start + 0.02 * (1 + ppm * 0.000001)
+                for microphone in [true, false] {
+                    samples.withUnsafeBufferPointer { grid.enqueue($0, microphone: microphone, captureStart: start) }
+                }
+                grid.drain(at: arrival) { _, _, _, time in
+                    blocks += 1
+                    maximumLatency = max(maximumLatency, arrival - time - 0.02)
+                }
+            }
+            XCTAssertGreaterThan(blocks, 2990)
+            XCTAssertLessThanOrEqual(maximumLatency, 0.021, "device drift \(ppm) ppm must not wait 500 ms for a settled hole")
+            XCTAssertEqual(grid.counters.overflow, 0)
+            XCTAssertGreaterThan(grid.counters.clockSlip, 0)
+            if ppm > 0 { XCTAssertGreaterThan(grid.counters.systemUnderflow, 0, "small clock holes remain counted") }
+        }
+    }
+
     func testContinuousResamplingPreservesHALCallbackSamplesAndTimestamps() {
         for (rate, frames) in [(48000.0, 512), (44100.0, 512), (24000.0, 256)] {
             for liveMic in [false, true] {

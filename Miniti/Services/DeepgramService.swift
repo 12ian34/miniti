@@ -844,6 +844,7 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
     private var credential: String = ""
     private var authorizationScheme: DeepgramAuthorizationScheme = .token
     private var isConnected = false
+    private var socketIsOpen = false
     private var connectionGeneration: UInt64 = 0
     var diagnosticConnectionGeneration: UInt64 { connectionGeneration }
     nonisolated let transportEvidence = AudioTransportEvidence()
@@ -1153,6 +1154,7 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
         )
         connectionState = .connecting
         initialConnectionFailure = nil
+        socketIsOpen = false
         speakerHistory = [:]
         confirmedSpeakerIDs = []
         pendingSpeakerEvidence = [:]
@@ -1297,8 +1299,9 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
         let localFinish = localFinishOperation
         let isLocal = session != nil || localFinish != nil
         guard isLocal || socket != nil || operation != nil else { return }
-        // A socket that never opened cannot acknowledge CloseStream or own submitted audio.
-        if !isLocal, operation == nil, !isConnected {
+        // A socket that never opened or has closed cannot acknowledge CloseStream.
+        // Transport openness is separate from health: a retired open socket still drains.
+        if !isLocal, operation == nil, !socketIsOpen {
             lastFinalizationComplete = false
             disconnect()
             return
@@ -1371,6 +1374,7 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
         // socket still need it, and a reconnect within the meeting replaces it anyway.
         webSocketTask?.cancel(with: .normalClosure, reason: nil)
         webSocketTask = nil
+        socketIsOpen = false
         urlSession?.invalidateAndCancel()
         urlSession = nil
         isConnected = false
@@ -2281,6 +2285,7 @@ extension DeepgramService {
             guard let self, webSocketTask == self.webSocketTask, self.connectionState == .connecting else { return }
             self.initialConnectionTimeout?.cancel(); self.initialConnectionTimeout = nil
             self.isConnected = true
+            self.socketIsOpen = true
             self.startPCMSender(for: webSocketTask)
             self._sendConnected = true
             self._sendTask = webSocketTask
@@ -2307,6 +2312,7 @@ extension DeepgramService {
                 return
             }
             self.stopKeepAlive()
+            self.socketIsOpen = false
             self.isConnected = false
             self._sendConnected = false
             if self.connectionState != .error {

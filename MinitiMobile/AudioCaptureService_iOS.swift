@@ -406,7 +406,7 @@ final class AudioCaptureService: NSObject, ObservableObject, @unchecked Sendable
         if now - lastMicHeartbeat > 10.0 {
             lastMicHeartbeat = now
             let level = calculateLevelVDSP(buffer)
-            DebugLogger.shared.log(.audio, "Mic heartbeat: \(micBufferCount) buffers, level=\(String(format: "%.5f", level)), frames=\(micSamples)")
+            DebugLogger.shared.log(.audio, "Mic heartbeat: \(micBufferCount) buffers, level=\(String(format: "%.5f", level)), frames=\(micSamples), timestampMaxUs=\(Int(converter.maximumTimestampDeviation * 1_000_000)), converterResets=\(converter.discontinuityResets)")
         }
         
         // Send mic-only data to callback

@@ -8,6 +8,30 @@ import AVFoundation
 
 final class DeepgramParsingTests: XCTestCase {
 
+    func testMicrophoneTimestampNoiseRetainsConverterHistory() throws {
+        let output = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true))
+        for (rate, frames) in [(48000.0, 4800), (44100.0, 4410), (48000.0, 4096)] {
+            let format = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatFloat32, sampleRate: rate, channels: 1, interleaved: false))
+            let reference = MicrophonePCMConverter(outputFormat: output)
+            let jittered = MicrophonePCMConverter(outputFormat: output)
+            let input = try XCTUnwrap(AVAudioPCMBuffer(pcmFormat: format, frameCapacity: AVAudioFrameCount(frames)))
+            input.frameLength = AVAudioFrameCount(frames)
+            for frame in 0..<frames { input.floatChannelData![0][frame] = 0.25 }
+            for index in 0..<120 {
+                let start = 100 + Double(index * frames) / rate
+                let jitter = index % 2 == 0 ? 0.00025 : -0.00025
+                let expected = try XCTUnwrap(reference.convert(input, captureStart: start))
+                let actual = try XCTUnwrap(jittered.convert(input, captureStart: start + jitter))
+                XCTAssertEqual(actual.buffer.frameLength, expected.buffer.frameLength)
+                XCTAssertEqual(actual.captureStart, expected.captureStart + jitter, accuracy: 0.00000001)
+            }
+            XCTAssertEqual(jittered.discontinuityResets, 0)
+            XCTAssertEqual(jittered.maximumTimestampDeviation, 0.0005, accuracy: 0.00000001)
+            XCTAssertEqual(try XCTUnwrap(jittered.convert(input, captureStart: 200)).captureStart, 200)
+            XCTAssertEqual(jittered.discontinuityResets, 1)
+        }
+    }
+
     func testMicrophoneConversionRetainsFractionalFramesWithoutReplayingInput() throws {
         let outputFormat = try XCTUnwrap(AVAudioFormat(commonFormat: .pcmFormatInt16, sampleRate: 16000, channels: 1, interleaved: true))
         for rate in [48000.0, 44100.0, 24000.0] {
@@ -1290,9 +1314,30 @@ final class BoundedPCMSenderTests: XCTestCase {
     }
 
     @MainActor
+    func testOpenedSocketRetiredForCaptureGapStillDrainsAtStop() async throws {
+        let service = DeepgramService()
+        var socket: URLSessionWebSocketTask?
+        service.socketStarter = { socket = $0 }
+        service.socketSend = { _, _, completion in completion(nil) }
+        service.configure(credential: "synthetic", authorizationScheme: .token)
+        service.connect(language: "en")
+        service.urlSession(.shared, webSocketTask: try XCTUnwrap(socket), didOpenWithProtocol: nil)
+        try await TestSupport.waitUntil { service.connectionState == .connected }
+        service.sendCapturedAudio(.init(data: Data(count: 640), captureTime: 100, meetingTime: 0))
+        service.sendCapturedAudio(.init(data: Data(count: 640), captureTime: 106, meetingTime: 6))
+        try await TestSupport.waitUntil { service.connectionState == .error }
+        service.finalDrainDuration = .milliseconds(80)
+        let start = ContinuousClock.now
+        await service.gracefulDisconnect()
+        XCTAssertGreaterThanOrEqual(start.duration(to: .now), .milliseconds(70), "the previously opened socket must receive its bounded tail window")
+        service.cancelAudioHandoff()
+    }
+
+    @MainActor
     func testStopDoesNotWaitForMetadataFromAnUnopenedSocket() async {
         let service = DeepgramService()
         service.socketStarter = { _ in }
+        service.configure(credential: "synthetic", authorizationScheme: .token)
         service.connect(language: "en")
         let start = ContinuousClock.now
         await service.gracefulDisconnect()

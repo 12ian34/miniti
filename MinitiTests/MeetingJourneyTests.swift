@@ -1874,7 +1874,12 @@ extension MeetingJourneyTests {
         state.isRecording = true
         state.beginRecordingDiagnostics()
         let service = try XCTUnwrap(state.deepgramService)
-        service.connectionState = .connected
+        var socket: URLSessionWebSocketTask?
+        service.socketStarter = { socket = $0 }
+        service.configure(credential: "synthetic", authorizationScheme: .token)
+        service.connect(language: "en")
+        service.urlSession(.shared, webSocketTask: try XCTUnwrap(socket), didOpenWithProtocol: nil)
+        try await TestSupport.waitUntil { service.connectionState == .connected }
         let generation = service.diagnosticConnectionGeneration
         var names: [String] = []
         state.diagnosticEventObserver = { name, _ in names.append(name) }
@@ -1883,6 +1888,9 @@ extension MeetingJourneyTests {
         XCTAssertEqual(service.connectionState, .connected)
         XCTAssertEqual(service.diagnosticConnectionGeneration, generation)
         XCTAssertFalse(names.contains("deepgram_unexpected_disconnect"))
+        service.urlSession(.shared, webSocketTask: try XCTUnwrap(socket), didCloseWith: .normalClosure, reason: nil)
+        try await TestSupport.waitUntil { names.contains("deepgram_unexpected_disconnect") }
+        XCTAssertEqual(names.filter { $0 == "deepgram_reconnect_scheduled" }.count, 2)
         state.stopRecording()
         try await TestSupport.waitUntil { !state.isFinalizingMeeting }
     }

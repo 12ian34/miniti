@@ -3130,7 +3130,7 @@ final class AppState: ObservableObject {
             // Credential preparation can fail while the old engine is still healthy.
             // Only close a connection once this owner has established the cut.
             if cutEstablished { service.disconnect() }
-            self.exhaustedReconnectConnection = service.diagnosticConnectionGeneration
+            self.exhaustedReconnectConnection = cutEstablished ? service.diagnosticConnectionGeneration : nil
             self.enqueueDiagnosticEvent("deepgram_reconnect_exhausted", category: .deepgram, level: .error,
                 details: ["recovery_reason": reasonCode])
             if !cutEstablished, service.connectionState == .connected {
