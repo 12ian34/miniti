@@ -1,6 +1,8 @@
 # Large-history responsiveness and sustained-session budgets
 
-Status: scoped future work, not implemented; version unassigned. Reconciled 2026-10-27. Priority is in [the roadmap](../roadmap.md). This is a bounded deliverable, not an ongoing maintenance programme. Confirm design and release scope before implementation.
+Current release checkpoint, 2026-12-04: assigned to [3.12.0](../releases/3.12.0.md), after its first language/shortcut work. Planning only; this package is not implemented. Original package/stage IDs and acceptance remain below. The [current 3.12 contract](../releases/3.12.0.md#current-account-and-registry-contract) owns compatibility and activation; older release-stage labels below are historical inputs.
+
+Status: selected for 3.12.0, not implemented. Reconciled 2026-10-27. Priority is in [the roadmap](../roadmap.md). This is a bounded deliverable, not an ongoing maintenance programme. Scope is selected; runtime evidence remains pending.
 
 Proposed split on 2026-11-11 (decision S-2): HP1, budgets, History search snapshot, long-session baseline and measured fixes, for 3.10.0; HP2, the design-system consolidation below, stays later. Update 2026-11-15 (Ian): the split stands, HP1 is not in 3.10.0 and was confirmed for 3.11.0 (Ian, 2026-11-16) and moved to 3.12.0 by Ian later the same day; not started. Slices: [3.10.0 checklist](../releases/3.10.0.md#hp1-history-and-long-session-budgets-proposed).
 
