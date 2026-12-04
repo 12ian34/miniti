@@ -892,6 +892,69 @@ final class AppStateComputationTests: XCTestCase {
         XCTAssertTrue(supported.isEmpty)
     }
 
+    func testSpeakerNamesRejectMentionsAndInventedSurnames() {
+        func supported(_ text: String, proposed: String = "Sarah Chen", calendar: [String] = []) -> [String: String] {
+            AppState.transcriptSupportedSpeakerNames(["0": proposed], finalSegments: [
+                .init(id: UUID(), text: text, speaker: 0, timestamp: 0, isFinal: true),
+                .init(id: UUID(), text: "Yes, the proposal is ready.", speaker: 1, timestamp: 5, isFinal: true)
+            ], calendarAttendeeNames: calendar)
+        }
+        for text in ["Sarah cannot join", "Sarah's proposal is ready", "She said I'm Sarah", "This is Sarah, our marketing lead"] {
+            XCTAssertTrue(supported(text, calendar: ["Sarah Chen"]).isEmpty)
+        }
+        XCTAssertTrue(supported("Hi, I'm Sarah.").isEmpty, "a first name cannot invent Chen")
+        XCTAssertEqual(supported("Hi, I'm Sarah.", calendar: ["Sarah Chen"]), ["0": "Sarah Chen"])
+        XCTAssertTrue(supported("Hi, I'm Sarah.", proposed: "Sarah", calendar: ["Sarah Chen", "Sarah Jones"]).isEmpty)
+        XCTAssertEqual(supported("My name is Sarah Chen."), ["0": "Sarah Chen"])
+        XCTAssertEqual(supported("My name is Sarah Chen.", calendar: ["Sarah Jones"]), ["0": "Sarah Chen"])
+        XCTAssertEqual(supported("My name is Sarah Chen.", proposed: "Sarah", calendar: ["Sarah Jones"]), ["0": "Sarah"])
+        XCTAssertTrue(supported("My name is Sarah Chen.", proposed: "Sarah Jones", calendar: ["Sarah Jones"]).isEmpty)
+    }
+
+    @MainActor
+    func testCalendarIdentityCountsEmailOnlyGuestsAndIgnoresTransientSplits() throws {
+        let state = AppState()
+        let meeting = Meeting(title: "calendar identity")
+        state.currentMeeting = meeting
+        let attendee = MeetingAttendee(email: "sarah@example.com", displayName: "Sarah Chen", domain: "example.com", responseStatus: "accepted", isOrganizer: false, isSelf: false)
+        let emailOnly = MeetingAttendee(email: "other@example.com", displayName: nil, domain: "example.com", responseStatus: "accepted", isOrganizer: false, isSelf: false)
+        let declined = MeetingAttendee(email: "absent@example.com", displayName: "Absent", domain: "example.com", responseStatus: "declined", isOrganizer: false, isSelf: false)
+        let originals = (0..<5).map { AppState.LiveSegment(id: UUID(), text: "A final utterance", speaker: 0, timestamp: Double($0), isFinal: true, source: .system) }
+        state.liveSegments = originals
+        meeting.attendees = [attendee, emailOnly]
+        XCTAssertFalse(state.applyOneToOneCalendarSpeakerName(finalSegments: originals))
+        meeting.attendees = [attendee, declined]
+        XCTAssertTrue(state.applyOneToOneCalendarSpeakerName(finalSegments: originals))
+        XCTAssertEqual(state.liveSpeakerNames["0"], "Sarah Chen")
+        XCTAssertEqual(meeting.speakerNameEvidence["0"], "calendar")
+        let fragments = (0..<2).map { AppState.LiveSegment(id: UUID(), text: "Short split", speaker: 1, timestamp: Double($0 + 5), isFinal: true, source: .system) }
+        XCTAssertEqual(state.stableCalendarSpeaker(finalSegments: originals + fragments)?.0, 0)
+        XCTAssertFalse(state.applyOneToOneCalendarSpeakerName(finalSegments: originals + fragments))
+        XCTAssertEqual(state.liveSpeakerNames["0"], "Sarah Chen")
+        let sustained = (0..<5).map { AppState.LiveSegment(id: UUID(), text: "Another remote person", speaker: 1, timestamp: Double($0 + 5), isFinal: true, source: .system) }
+        XCTAssertNil(state.stableCalendarSpeaker(finalSegments: originals + sustained))
+        XCTAssertEqual(meeting.speakerNames["0"], "Sarah Chen")
+        let sharedResult = UUID()
+        let shards = (0..<5).map { AppState.LiveSegment(id: UUID(), text: "A parser shard", speaker: 0, timestamp: Double($0), isFinal: true, source: .system, finalResultID: sharedResult) }
+        XCTAssertNil(state.stableCalendarSpeaker(finalSegments: shards))
+        state.setLiveSpeakerAttendee(id: 0, attendee: attendee)
+        XCTAssertEqual(meeting.speakerNameEvidence["0"], "attendee")
+        XCTAssertEqual(meeting.speakerEmails["0"], attendee.email)
+    }
+
+    func testVoiceLearningRequiresIdentityAuthorityAndValidCalendarAtEnd() {
+        for evidence in [SpeakerNameEvidence.manual, .introduction, .suggestion] {
+            XCTAssertFalse(evidence.permitsVoiceLearning(calendarStillValid: true, hasEmail: true))
+        }
+        for evidence in [SpeakerNameEvidence.attendee, .voice] {
+            XCTAssertTrue(evidence.permitsVoiceLearning(calendarStillValid: false, hasEmail: true))
+            XCTAssertFalse(evidence.permitsVoiceLearning(calendarStillValid: true, hasEmail: false))
+        }
+        XCTAssertTrue(SpeakerNameEvidence.calendar.permitsVoiceLearning(calendarStillValid: true, hasEmail: true))
+        XCTAssertFalse(SpeakerNameEvidence.calendar.permitsVoiceLearning(calendarStillValid: false, hasEmail: true))
+        XCTAssertNil(SpeakerNameEvidence(rawValue: "legacy-or-future"))
+    }
+
     func testTranscriptSupportedSpeakerNamesAcceptsSelfIntroduction() {
         let segments = [
             AppState.LiveSegment(id: UUID(), text: "Hi, I'm Alice from product.", speaker: 0, timestamp: 0, isFinal: true),
@@ -926,15 +989,9 @@ final class AppStateComputationTests: XCTestCase {
         XCTAssertTrue(
             AppState.transcriptSupportedSpeakerNames(["0": "Sasha"], finalSegments: segments).isEmpty
         )
-        // Calendar attendees accept a three-segment window.
-        XCTAssertEqual(
-            AppState.transcriptSupportedSpeakerNames(
-                ["0": "Sasha"],
-                finalSegments: segments,
-                calendarAttendeeNames: ["Sasha"]
-            ),
-            ["0": "Sasha"]
-        )
+        // Calendar presence does not make a third-party mention identity evidence.
+        XCTAssertTrue(AppState.transcriptSupportedSpeakerNames(["0": "Sasha"], finalSegments: segments,
+                                                              calendarAttendeeNames: ["Sasha"]).isEmpty)
     }
 
     func testTranscriptSupportedSpeakerNamesRejectsThirdPartyMentionEvenForCalendar() {

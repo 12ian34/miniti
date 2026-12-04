@@ -1839,6 +1839,7 @@ final class AppState: ObservableObject {
     let voicePrintEmbedder = VoicePrintEmbedderService()
     /// Live speaker ids named by a confident print this session; naming must not overwrite them.
     @Published var livePrintMatchedIDs: Set<String> = []
+    @Published var liveSpeakerNameSuggestions: [String: String] = [:]
     /// Live speaker ids with a close-but-uncertain print, offered in the rename sheet.
     @Published var livePrintSuggestions: [String: VoicePrintSuggestion] = [:]
     var lastVoicePrintMatchAt: Date?
@@ -2338,6 +2339,7 @@ final class AppState: ObservableObject {
         /// Explicit capture source. Nil for legacy segments recorded before
         /// source tracking; those fall back to the reserved mic ID range.
         var source: TranscriptSource? = nil
+        var finalResultID: UUID? = nil
         var languageCodeRaw: String? = nil
         var languageEvidenceRaw: String? = nil
 
@@ -2423,6 +2425,7 @@ final class AppState: ObservableObject {
                 timestamp: existing.timestamp,
                 isFinal: true,
                 source: existing.source ?? newSegment.source,
+                finalResultID: newSegment.finalResultID,
                 languageCodeRaw: newSegment.languageCodeRaw,
                 languageEvidenceRaw: newSegment.languageEvidenceRaw
             )
@@ -4900,6 +4903,7 @@ final class AppState: ObservableObject {
                 timestamp: timestamp,
                 isFinal: true,
                 source: segment.source,
+                finalResultID: segment.finalResultID,
                 languageCodeRaw: segment.languageCodeRaw,
                 languageEvidenceRaw: segment.languageEvidenceRaw
             )
@@ -5857,11 +5861,15 @@ final class AppState: ObservableObject {
     /// Build the list of candidate real names to bias the LLM toward.
     /// Currently drawn from calendar attendees (excluding the local user).
     private func speakerNameCandidates() -> [String] {
-        guard let meeting = currentMeeting else { return [] }
-        return meeting.attendees.compactMap { attendee -> String? in
-            if attendee.isSelf { return nil }
-            let name = attendee.displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            return name.isEmpty ? nil : name
+        Self.calendarSpeakerAttendees(currentMeeting?.attendees ?? []).map(SpeakerAttendeeMatcher.displayName)
+    }
+
+    nonisolated static func calendarSpeakerAttendees(_ attendees: [MeetingAttendee]) -> [MeetingAttendee] {
+        var seen = Set<String>()
+        return attendees.filter { attendee in
+            guard !attendee.isSelf, attendee.responseStatus.lowercased() != "declined" else { return false }
+            let identity = attendee.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return identity.isEmpty || seen.insert(identity).inserted
         }
     }
 
@@ -5881,7 +5889,7 @@ final class AppState: ObservableObject {
         let kept = Self.jevSpeakerNamingSegments(finalSegments, candidateNames: candidates)
         let transcript = transcriptTextWithSpeakerIDs(from: kept)
         guard !transcript.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
-        let attendees = (currentMeeting?.attendees ?? []).compactMap { attendee -> MinitiAPIService.ClassifyAttendee? in
+        let attendees = (currentMeeting?.attendees ?? []).filter { $0.responseStatus.lowercased() != "declined" }.compactMap { attendee -> MinitiAPIService.ClassifyAttendee? in
             let name = attendee.displayName?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             guard !name.isEmpty else { return nil }
             return MinitiAPIService.ClassifyAttendee(name: name, role: nil, isSelf: attendee.isSelf)
@@ -5951,47 +5959,44 @@ final class AppState: ObservableObject {
     /// transcript has exactly one confirmed system-channel speaker with enough
     /// speech, name that speaker after the attendee without an API request.
     /// Returns true when a name was applied.
+    /// Current-epoch provider finals, with transient fragment IDs below threshold ignored.
+    func stableCalendarSpeaker(finalSegments: [LiveSegment]) -> (Int, MeetingAttendee)? {
+        let attendees = Self.calendarSpeakerAttendees(currentMeeting?.attendees ?? [])
+        guard attendees.count == 1, let attendee = attendees.first else { return nil }
+        var results: [Int: Set<UUID>] = [:]
+        for segment in finalSegments.reversed() {
+            if segment.timestamp < deepgramTimelineOffset { break }
+            guard segment.isFinal, segment.source == .system,
+                  !effectiveLiveSelfSpeakerIDs.contains(segment.speaker),
+                  !DeepgramService.isMicAppSpeakerID(segment.speaker),
+                  liveSpeakerNames[String(segment.speaker)] != Self.unavailableSpeakerName,
+                  !segment.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
+            results[segment.speaker, default: []].insert(segment.finalResultID ?? segment.id)
+        }
+        let stable = results.filter { $0.value.count >= 5 }
+        guard stable.count == 1, let id = stable.first?.key else { return nil }
+        return (id, attendee)
+    }
+
     @discardableResult
-    private func applyOneToOneCalendarSpeakerName(finalSegments: [LiveSegment]) -> Bool {
-        let candidates = speakerNameCandidates()
-        guard candidates.count == 1, let attendeeName = candidates.first else { return false }
-
-        var systemSpeakerCounts: [Int: Int] = [:]
-        for segment in finalSegments where segment.isFinal {
-            guard !segment.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
-            let source = segment.source
-            let isSystem: Bool
-            if let source {
-                isSystem = source == .system
-            } else {
-                // Legacy rows without source are not treated as system.
-                isSystem = false
-            }
-            guard isSystem, liveSpeakerNames[String(segment.speaker)] != Self.unavailableSpeakerName, !DeepgramService.isMicAppSpeakerID(segment.speaker) else { continue }
-            systemSpeakerCounts[segment.speaker, default: 0] += 1
-        }
-        guard systemSpeakerCounts.count == 1,
-              let (speakerID, count) = systemSpeakerCounts.first,
-              count >= 5 else {
-            return false
-        }
-
+    func applyOneToOneCalendarSpeakerName(finalSegments: [LiveSegment]) -> Bool {
+        guard let (speakerID, attendee) = stableCalendarSpeaker(finalSegments: finalSegments) else { return false }
         let key = String(speakerID)
-        guard !liveSpeakerOverrides.contains(key), !livePrintMatchedIDs.contains(key) else { return false }
-        if liveSpeakerNames[key] == attendeeName { return false }
-
-        var merged = liveSpeakerNames
-        merged[key] = attendeeName
-        liveSpeakerNames = merged
+        let name = SpeakerAttendeeMatcher.displayName(for: attendee)
+        guard !liveSpeakerOverrides.contains(key), !livePrintMatchedIDs.contains(key),
+              currentMeeting?.speakerNameEvidence[key] != SpeakerNameEvidence.introduction.rawValue else { return false }
+        // A changed calendar cannot silently replace an established identity.
+        if let old = liveSpeakerNames[key], old != name,
+           currentMeeting?.speakerNameEvidence[key] == SpeakerNameEvidence.calendar.rawValue { return false }
+        let changed = liveSpeakerNames[key] != name
+        if changed { liveSpeakerNames[key] = name }
         if let meeting = currentMeeting {
-            meeting.speakerNames = merged
+            meeting.speakerNames = liveSpeakerNames
+            var evidence = meeting.speakerNameEvidence; evidence[key] = SpeakerNameEvidence.calendar.rawValue
+            meeting.speakerNameEvidence = evidence
             saveCurrentMeetingIfNeeded()
         }
-        DebugLogger.shared.log(
-            .app,
-            "Speaker-names 1:1 shortcut: id=\(speakerID) -> \(attendeeName)"
-        )
-        return true
+        return changed
     }
 
     /// True when some non-self speaker with at least three words of speech has no
@@ -6038,6 +6043,9 @@ final class AppState: ObservableObject {
             }
         }
 
+        let identityEpoch = deepgramService?.diagnosticConnectionGeneration
+        let credentialGeneration = clientAuthManager.credentialGeneration
+        let account = clientAuthManager.status.accountID
         let candidates = speakerNameCandidates()
         let model = OpenAIModel.gpt6Luna
         DebugLogger.shared.log(
@@ -6047,7 +6055,12 @@ final class AppState: ObservableObject {
 
         do {
             let inferred: [String: String]
-            if let jevNames = await inferSpeakerNamesWithJevIfEnabled(finalSegments: finalSegments, candidates: candidates, meetingID: meetingID) {
+            let jevNames = await inferSpeakerNamesWithJevIfEnabled(finalSegments: finalSegments, candidates: candidates, meetingID: meetingID)
+            guard currentMeeting?.id == meetingID, autoInferSpeakerNames, !privateModeEnabled,
+                  deepgramService?.diagnosticConnectionGeneration == identityEpoch,
+                  clientAuthManager.credentialGeneration == credentialGeneration,
+                  clientAuthManager.status.accountID == account else { return }
+            if let jevNames {
                 inferred = jevNames
             } else if appMode == .managed, let minitiAPIService {
                 let deviceId = DeviceIdentifier.getOrCreateDeviceId()
@@ -6071,7 +6084,10 @@ final class AppState: ObservableObject {
                 return
             }
 
-            guard currentMeeting?.id == meetingID else {
+            guard currentMeeting?.id == meetingID, autoInferSpeakerNames, !privateModeEnabled,
+                  deepgramService?.diagnosticConnectionGeneration == identityEpoch,
+                  clientAuthManager.credentialGeneration == credentialGeneration,
+                  clientAuthManager.status.accountID == account else {
                 DebugLogger.shared.log(.app, "Dropping stale speaker-names response (meeting changed)")
                 return
             }
@@ -6100,18 +6116,26 @@ final class AppState: ObservableObject {
                 return
             }
 
-            // Merge: inference can refine prior inferred names, but never overwrite a user override.
+            for (key, value) in supported where currentMeeting?.speakerNameEvidence[key] == SpeakerNameEvidence.calendar.rawValue && liveSpeakerNames[key] != value {
+                liveSpeakerNameSuggestions[key] = value
+            }
+            // Confirmed and calendar identities survive weaker or contradictory suggestions.
             var merged = liveSpeakerNames
             var applied = 0
             var skippedOverrides: [String] = []
-            for (key, value) in supported where !liveSpeakerOverrides.contains(key) && !livePrintMatchedIDs.contains(key) && liveSpeakerNames[key] != Self.unavailableSpeakerName {
+            for (key, value) in supported where !liveSpeakerOverrides.contains(key) && !livePrintMatchedIDs.contains(key) && liveSpeakerNames[key] != Self.unavailableSpeakerName && currentMeeting?.speakerNameEvidence[key] != SpeakerNameEvidence.calendar.rawValue {
                 merged[key] = value
+                if let meeting = currentMeeting {
+                    var evidence = meeting.speakerNameEvidence; evidence[key] = SpeakerNameEvidence.introduction.rawValue
+                    meeting.speakerNameEvidence = evidence
+                }
                 applied += 1
             }
             for key in supported.keys where liveSpeakerOverrides.contains(key) {
                 skippedOverrides.append(key)
             }
             liveSpeakerNames = merged
+            currentMeeting?.speakerNames = merged
             DebugLogger.shared.log(
                 .app,
                 "Speaker-names applied: total=\(merged.count), added/updated=\(applied), supported=\(Self.speakerNameDebugSummary(supported)), skipped_override_ids=\(skippedOverrides.sorted()), rejected_unsupported=\(rejected), rejected_ids=\(rejectedIDs), inferred=\(Self.speakerNameDebugSummary(sanitized))"
@@ -6137,6 +6161,8 @@ final class AppState: ObservableObject {
     func setLiveSpeakerName(id: Int, name: String?) {
         let key = String(id)
         let trimmed = name?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        liveSpeakerNameSuggestions.removeValue(forKey: key)
+        livePrintSuggestions.removeValue(forKey: key)
         var names = liveSpeakerNames
         var overrides = liveSpeakerOverrides
         if trimmed.isEmpty {
@@ -6152,7 +6178,12 @@ final class AppState: ObservableObject {
         // Mirror to the persisted meeting (if any) so the change survives across
         // resume-interrupted, app restarts, history, exports, and webhooks.
         if let meeting = currentMeeting {
-            meeting.setSpeakerName(id: key, name: trimmed.isEmpty ? nil : trimmed)
+            if let attendee = SpeakerAttendeeMatcher.match(name: trimmed, attendees: Self.calendarSpeakerAttendees(meeting.attendees)) {
+                meeting.setSpeakerAttendee(id: key, attendee: attendee)
+            } else {
+                meeting.setSpeakerName(id: key, name: trimmed.isEmpty ? nil : trimmed)
+            }
+            liveSpeakerNames = meeting.speakerNames
             saveCurrentMeetingIfNeeded()
         }
         DebugLogger.shared.log(.app, "Speaker-name override: id=\(key), name=\(trimmed.isEmpty ? "<cleared>" : trimmed)")
@@ -7188,32 +7219,58 @@ final class AppState: ObservableObject {
     }
 
     nonisolated static func transcriptSupportedSpeakerNames(
-        _ inferred: [String: String],
-        finalSegments: [LiveSegment],
-        calendarAttendeeNames: [String] = []
+        _ inferred: [String: String], finalSegments: [LiveSegment], calendarAttendeeNames: [String] = []
     ) -> [String: String] {
-        let sanitized = SpeakerNamesResponse.sanitize(inferred)
-        guard !sanitized.isEmpty else { return [:] }
-        let calendarNameKeys = Set(
-            calendarAttendeeNames
-                .map { speakerNameTokens($0).joined(separator: " ") }
-                .filter { !$0.isEmpty }
-        )
-
         var supported: [String: String] = [:]
-        for (key, name) in sanitized {
+        let finals = finalSegments.filter { $0.isFinal && !$0.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+        for (key, proposed) in SpeakerNamesResponse.sanitize(inferred) {
             guard let speaker = Int(key) else { continue }
-            let nameKey = speakerNameTokens(name).joined(separator: " ")
-            let isCalendarAttendee = !nameKey.isEmpty && calendarNameKeys.contains(nameKey)
-            guard speakerNameHasTranscriptEvidence(
-                name: name,
-                speaker: speaker,
-                segments: finalSegments,
-                adjacentWindow: isCalendarAttendee ? 3 : 1
-            ) else {
-                continue
+            let name = speakerNameTokens(proposed)
+            guard let first = name.first else { continue }
+            let candidates = calendarAttendeeNames.filter { speakerNameTokens($0).first == first }
+            let uniqueCalendar = candidates.count == 1 ? candidates.first : nil
+            var exactIntroduction = false
+            var firstIntroduction = false
+            var contradictsCalendarSurname = false
+            for segment in finals where segment.speaker == speaker {
+                let words = normalizedWordTokens(segment.text)
+                for prefix in [["i", "am"], ["i", "m"], ["my", "name", "is"]] {
+                    for start in 0...min(2, words.count) {
+                        let greeting = Array(words.prefix(start))
+                        guard [[], ["hi"], ["hello"], ["hey"], ["hi", "everyone"], ["hello", "everyone"]].contains(greeting),
+                              words.count >= start + prefix.count + 1,
+                              Array(words[start..<(start + prefix.count)]) == prefix else { continue }
+                        let suffix = Array(words.dropFirst(start + prefix.count))
+                        guard suffix.first == first, suffix.dropFirst().first != "s" else { continue }
+                        firstIntroduction = true
+                        if let uniqueCalendar {
+                            let calendarTokens = speakerNameTokens(uniqueCalendar)
+                            if calendarTokens.count > 1, suffix.count > 1,
+                               Array(suffix.prefix(calendarTokens.count)) != calendarTokens,
+                               !["from", "and", "at", "with", "here", "speaking", "calling", "nice", "good", "thanks", "thank"].contains(suffix[1]) {
+                                contradictsCalendarSurname = true
+                            }
+                        }
+                        if Array(suffix.prefix(name.count)) == name { exactIntroduction = true }
+                    }
+                }
             }
-            supported[key] = name
+            // A direct addressed reply needs its adjacent participant, not a bare nearby mention.
+            var addressed = false
+            for index in finals.indices where finals[index].speaker != speaker {
+                let words = normalizedWordTokens(finals[index].text)
+                if words.starts(with: ["thanks", first]), index > 0, finals[index - 1].speaker == speaker { addressed = true }
+                if words.first == first, words.count > 1,
+                   ["can", "could", "would", "what", "how", "do", "did", "will"].contains(words[1]),
+                   index + 1 < finals.count, finals[index + 1].speaker == speaker,
+                   let reply = normalizedWordTokens(finals[index + 1].text).first,
+                   ["yes", "no", "sure", "i", "we"].contains(reply) { addressed = true }
+            }
+            guard firstIntroduction || addressed else { continue }
+            if name.count > 1 {
+                guard exactIntroduction || (!contradictsCalendarSurname && (uniqueCalendar.map { speakerNameTokens($0) == name } ?? false)) else { continue }
+            } else if candidates.count > 1 { continue }
+            supported[key] = name.count > 1 || contradictsCalendarSurname ? proposed : (uniqueCalendar ?? proposed)
         }
         return supported
     }
@@ -7227,66 +7284,6 @@ final class AppState: ObservableObject {
             .joined(separator: ", ")
         let suffix = names.count > 8 ? ", +\(names.count - 8) more" : ""
         return "[\(pairs)\(suffix)]"
-    }
-
-    private nonisolated static func speakerNameHasTranscriptEvidence(
-        name: String,
-        speaker: Int,
-        segments: [LiveSegment],
-        adjacentWindow: Int = 1
-    ) -> Bool {
-        let nameTokens = speakerNameTokens(name)
-        guard let firstName = nameTokens.first else { return false }
-
-        for segment in segments where segment.speaker == speaker {
-            if textHasSelfIdentification(segment.text, firstName: firstName) {
-                return true
-            }
-        }
-
-        let window = max(1, adjacentWindow)
-        for index in segments.indices where segments[index].speaker != speaker {
-            guard textContainsNameToken(segments[index].text, firstName) else { continue }
-            let start = segments.index(index, offsetBy: -window, limitedBy: segments.startIndex) ?? segments.startIndex
-            let endExclusive = segments.index(index, offsetBy: window + 1, limitedBy: segments.endIndex) ?? segments.endIndex
-            var neighbor = start
-            while neighbor < endExclusive {
-                if neighbor != index, segments[neighbor].speaker == speaker {
-                    return true
-                }
-                neighbor = segments.index(after: neighbor)
-            }
-        }
-
-        return false
-    }
-
-    private nonisolated static func textHasSelfIdentification(_ text: String, firstName: String) -> Bool {
-        let words = normalizedWordTokens(text)
-        guard !words.isEmpty else { return false }
-        let introductoryPrefixes: [[String]] = [
-            ["i", "am"],
-            ["im"],
-            ["i", "m"],
-            ["my", "name", "is"],
-            ["this", "is"],
-            ["it", "s"],
-            ["its"],
-        ]
-
-        for prefix in introductoryPrefixes where words.count > prefix.count {
-            for index in 0...(words.count - prefix.count - 1) {
-                let candidatePrefix = Array(words[index..<(index + prefix.count)])
-                if candidatePrefix == prefix, words[index + prefix.count] == firstName {
-                    return true
-                }
-            }
-        }
-        return false
-    }
-
-    private nonisolated static func textContainsNameToken(_ text: String, _ nameToken: String) -> Bool {
-        normalizedWordTokens(text).contains(nameToken)
     }
 
     private nonisolated static func speakerNameTokens(_ name: String) -> [String] {
@@ -7649,6 +7646,7 @@ final class AppState: ObservableObject {
         liveDocTopics = []
         resetLiveVoicePrintState()
         liveSpeakerNames = [:]
+        liveSpeakerNameSuggestions = [:]
         liveSpeakerOverrides = []
         liveSelfSpeakerIDs = []
         notifiedQuestionIDs = []
@@ -10020,6 +10018,7 @@ final class AppState: ObservableObject {
                 #endif
                 finishRecordingDiagnostics(failed: recordingDiagnosticAttempt?.failed == true)
                 Task { await flushClientEvents(trigger: "recording drained") }
+                if autoInferSpeakerNames, !privateModeEnabled { applyOneToOneCalendarSpeakerName(finalSegments: liveSegments) }
                 if let speakerSessionIDAtStop, onDeviceDiarization.activeSessionID == speakerSessionIDAtStop {
                     learnVoicePrintsAtMeetingEnd()
                     onDeviceDiarization.endSession(expectedID: speakerSessionIDAtStop)
@@ -10263,6 +10262,7 @@ final class AppState: ObservableObject {
 
         // Reset speaker names
         liveSpeakerNames = [:]
+        liveSpeakerNameSuggestions = [:]
         liveSpeakerOverrides = []
         liveSelfSpeakerIDs = []
         lastSpeakerNamesSegmentCount = 0
@@ -12015,6 +12015,7 @@ final class AppState: ObservableObject {
         selectedCalendarEvent = event
         associatingCalendarMetadata = false
         applyLateCalendarCloudExclusion()
+        if autoInferSpeakerNames, !privateModeEnabled { applyOneToOneCalendarSpeakerName(finalSegments: liveSegments) }
         dismissedAutoStartEventIDs.insert(event.id)
         cancelAutoStartCountdown()
         rescheduleMeetingReminders()

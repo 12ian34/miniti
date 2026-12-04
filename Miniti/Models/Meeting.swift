@@ -92,6 +92,7 @@ final class Meeting {
     var docTopicsJSON: String?
 
     // Inferred speaker names (JSON-encoded [String: String] where key is speaker ID as string)
+    var speakerNameEvidenceJSON: String?
     var speakerNamesJSON: String?
 
     // Speaker IDs (as strings) that the user has manually named/overridden.
@@ -306,6 +307,16 @@ final class Meeting {
         }
     }
 
+    var speakerNameEvidence: [String: String] {
+        get {
+            guard let data = speakerNameEvidenceJSON?.data(using: .utf8) else { return [:] }
+            return (try? JSONDecoder().decode([String: String].self, from: data)) ?? [:]
+        }
+        set {
+            speakerNameEvidenceJSON = (try? JSONEncoder().encode(newValue)).flatMap { String(data: $0, encoding: .utf8) }
+        }
+    }
+
     var hasSpeakerNames: Bool {
         !speakerNames.isEmpty
     }
@@ -351,6 +362,9 @@ final class Meeting {
         if let attendee {
             setSpeakerName(id: id, name: SpeakerAttendeeMatcher.displayName(for: attendee))
             emails[id] = attendee.email.lowercased()
+            var evidence = speakerNameEvidence
+            evidence[id] = SpeakerNameEvidence.attendee.rawValue
+            speakerNameEvidence = evidence
         } else {
             emails.removeValue(forKey: id)
         }
@@ -390,8 +404,16 @@ final class Meeting {
         }
         speakerNames = names
         speakerOverrides = overrides
-        // A new name invalidates a hand-picked email unless the pick is being re-applied.
+        var evidence = speakerNameEvidence
+        let confirmedAttendee = SpeakerAttendeeMatcher.match(name: trimmed, attendees: attendees.filter { $0.responseStatus.lowercased() != "declined" })
+        evidence[id] = trimmed.isEmpty ? nil : (confirmedAttendee == nil ? SpeakerNameEvidence.manual.rawValue : SpeakerNameEvidence.attendee.rawValue)
+        speakerNameEvidence = evidence
+        // Explicit Save confirms the unique displayed attendee, including an unchanged name.
         var emails = speakerEmails
+        if let confirmedAttendee {
+            emails[id] = confirmedAttendee.email.lowercased(); speakerEmails = emails; return
+        }
+        // A new name invalidates a hand-picked email unless the pick is being re-applied.
         if let picked = emails[id], let attendee = attendees.first(where: { $0.email.lowercased() == picked }),
            SpeakerAttendeeMatcher.normalise(SpeakerAttendeeMatcher.displayName(for: attendee)) == SpeakerAttendeeMatcher.normalise(trimmed) {
             return
@@ -1368,5 +1390,20 @@ enum RecordingDevice: String, CaseIterable, Codable, Sendable {
         #else
         return UIDevice.current.userInterfaceIdiom == .pad ? .ipad : .iphone
         #endif
+    }
+}
+
+
+/// Display confidence is separate from permission to enroll a remembered voice.
+nonisolated enum SpeakerNameEvidence: String, Codable, Sendable {
+    case manual, attendee, voice, introduction, calendar, suggestion
+
+    func permitsVoiceLearning(calendarStillValid: Bool, hasEmail: Bool) -> Bool {
+        guard hasEmail else { return false }
+        switch self {
+        case .attendee, .voice: return true
+        case .calendar: return calendarStillValid
+        case .manual, .introduction, .suggestion: return false
+        }
     }
 }

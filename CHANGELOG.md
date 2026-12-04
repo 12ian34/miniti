@@ -4,6 +4,8 @@
 
 - new: (macOS and iOS) change transcription language during a meeting without starting a new recording
 - new: (macOS and iOS) Automatic transcribes mixed-language calls with cloud transcription
+- improvement: (macOS and iOS) speaker names need clearer evidence, and brief speaker splits keep their calendar name
+- improvement: (macOS and iOS) remembered voices require confirmation for ai-named guests in group calls
 - improvement: (macOS and iOS) summaries follow your selected language when a call uses multiple languages
 - improvement: (macOS and iOS) check the language from a quiet prompt when transcription repeatedly struggles
 - improvement: (macOS and iOS) Coaching counts fillers in each segment's language and shows when language coverage is incomplete

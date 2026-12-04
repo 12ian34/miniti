@@ -33,6 +33,17 @@ final class WebhookPayloadTests: XCTestCase, @unchecked Sendable {
         super.tearDown()
     }
 
+    func testSavedPayloadKeepsDisplayNameEmailAndIdentityEvidenceSeparate() {
+        let meeting = Meeting(title: "identity export")
+        meeting.speakerNames = ["0": "Sarah Chen"]
+        meeting.speakerEmails = ["0": "sarah@example.com"]
+        meeting.speakerNameEvidence = ["0": "calendar"]
+        let payload = WebhookService.payloadFromMeeting(meeting)
+        XCTAssertEqual(payload.meeting.speakerNames?["0"], "Sarah Chen")
+        XCTAssertEqual(payload.meeting.speakerEmails?["0"], "sarah@example.com")
+        XCTAssertEqual(payload.meeting.speakerNameEvidence?["0"], "calendar")
+    }
+
     // MARK: - Transport policy (P0.9)
 
     func testWebhookURLRequiresHTTPSWithHost() {

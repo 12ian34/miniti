@@ -67,6 +67,9 @@ extension AppState {
 
     private func applyVoicePrintMatch(_ match: VoicePrintMatcher.Match) {
         let key = String(match.speakerID)
+        let previousName = liveSpeakerNames[key]
+        let previousEvidence = currentMeeting?.speakerNameEvidence[key]
+        let previousEmail = currentMeeting?.speakerEmails[key]
         guard !liveSpeakerOverrides.contains(key) else { return }
         livePrintSuggestions.removeValue(forKey: key)
         if match.print.isSelf {
@@ -85,11 +88,19 @@ extension AppState {
                     emails[key] = email
                     meeting.speakerEmails = emails
                 }
-                saveCurrentMeetingIfNeeded()
             }
             DebugLogger.shared.log(.app, "Voice print: id=\(key) is \(match.print.displayName) (\(String(format: "%.2f", match.similarity)))")
         }
+        if let meeting = currentMeeting {
+            var evidence = meeting.speakerNameEvidence; evidence[key] = SpeakerNameEvidence.voice.rawValue
+            meeting.speakerNameEvidence = evidence
+            if let email = match.print.email {
+                var emails = meeting.speakerEmails; emails[key] = email; meeting.speakerEmails = emails
+            }
+        }
         livePrintMatchedIDs.insert(key)
+        if previousName != liveSpeakerNames[key] || previousEvidence != currentMeeting?.speakerNameEvidence[key]
+            || previousEmail != currentMeeting?.speakerEmails[key] { saveCurrentMeetingIfNeeded() }
     }
 
     /// The person confirmed a suggestion from the rename sheet.
@@ -107,23 +118,48 @@ extension AppState {
     /// collector finishes its tail off the main actor and the merge happens after.
     func learnVoicePrintsAtMeetingEnd() {
         guard voicePrintsWanted, let collector = onDeviceDiarization.activeCollector, let map = deepgramService?.onDeviceSpeakerMap else { return }
+        _ = finishVoiceLearning(collector: collector, map: map, store: voicePrints)
+    }
+
+    /// The final asynchronous merge owns a snapshot of identity and account authority.
+    @discardableResult
+    func finishVoiceLearning(collector: VoicePrintCollector, map: [TranscriptSource: [Int: Int]], store: VoicePrintStore) -> Task<Void, Never>? {
         let selfIDs = effectiveLiveSelfSpeakerIDs
         let names = liveSpeakerNames
-        let overrides = liveSpeakerOverrides
+        guard voicePrintsWanted, let meeting = currentMeeting else { return nil }
+        let meetingID = meeting.id
+        let account = clientAuthManager.status.accountID
+        let credentials = clientAuthManager.credentialGeneration
+        let conflicts = liveSpeakerNameSuggestions
+        let attendees = meeting.attendeesJSON
+        let evidence = meeting.speakerNameEvidence
+        let calendar = stableCalendarSpeaker(finalSegments: liveSegments)
+        let calendarID = calendar?.0
+        let calendarEmail = calendar?.1.email.lowercased()
+        let epoch = deepgramService?.diagnosticConnectionGeneration
         let emails = currentMeeting?.resolvedSpeakerEmails ?? [:]
         let selfOn = voicePrintSelfEnabled
         let othersOn = voicePrintOthersEnabled
-        let store = voicePrints
-        Task { @MainActor in
+        return Task { @MainActor in
             await collector.finish()
+            guard self.voicePrintsWanted, self.currentMeeting?.id == meetingID,
+                  self.clientAuthManager.status.accountID == account,
+                  self.clientAuthManager.credentialGeneration == credentials,
+                  self.liveSpeakerNames == names, self.currentMeeting?.speakerNameEvidence == evidence,
+                  self.currentMeeting?.attendeesJSON == attendees, self.liveSpeakerNameSuggestions == conflicts,
+                  self.effectiveLiveSelfSpeakerIDs == selfIDs,
+                  self.currentMeeting?.resolvedSpeakerEmails == emails,
+                  self.deepgramService?.diagnosticConnectionGeneration == epoch else { return }
             var learnt: [String] = []
             for voice in collector.snapshot() where voice.speechSeconds >= VoicePrintMatcher.learnMinimumSeconds {
                 guard let appID = map[voice.source]?[voice.slot] else { continue }
                 let key = String(appID)
-                if selfOn, selfIDs.contains(appID) {
+                if selfOn, self.voicePrintSelfEnabled, selfIDs.contains(appID) {
                     store.merge(key: VoicePrint.selfKey, displayName: "You", email: nil, vector: voice.vector, speechSeconds: voice.speechSeconds)
                     learnt.append("you")
-                } else if othersOn, let email = emails[key], let name = names[key] ?? (overrides.contains(key) ? names[key] : nil) {
+                } else if othersOn, self.voicePrintOthersEnabled, let email = emails[key], let name = names[key],
+                          let authority = evidence[key].flatMap(SpeakerNameEvidence.init(rawValue:)),
+                          authority.permitsVoiceLearning(calendarStillValid: calendarID == appID && calendarEmail == email.lowercased() && conflicts[key] == nil, hasEmail: !email.isEmpty) {
                     store.merge(key: email, displayName: name, email: email, vector: voice.vector, speechSeconds: voice.speechSeconds)
                     learnt.append(email)
                 }

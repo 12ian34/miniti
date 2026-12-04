@@ -42,6 +42,7 @@ enum WebhookService {
             let speakerCount: Int
             let speakerNames: [String: String]?
             let speakerEmails: [String: String]?
+            var speakerNameEvidence: [String: String]? = nil
             let transcript: [TranscriptEntry]
             let transcriptEditedAt: String?
             let transcriptRevision: Int?
@@ -59,6 +60,7 @@ enum WebhookService {
                 case speakerCount = "speaker_count"
                 case speakerNames = "speaker_names"
                 case speakerEmails = "speaker_emails"
+                case speakerNameEvidence = "speaker_name_evidence"
                 case transcriptEditedAt = "transcript_edited_at"
                 case transcriptRevision = "transcript_revision"
                 case insightsStale = "insights_stale"
@@ -384,6 +386,7 @@ enum WebhookService {
                 speakerCount: speakers.count,
                 speakerNames: speakerNames.isEmpty ? nil : speakerNames,
                 speakerEmails: speakerEmails.isEmpty ? nil : speakerEmails,
+                speakerNameEvidence: meeting.speakerNameEvidence.isEmpty ? nil : meeting.speakerNameEvidence,
                 transcript: transcript,
                 transcriptEditedAt: meeting.transcriptEditedAt.map { fmt.string(from: $0) },
                 transcriptRevision: meeting.hasTranscriptEdits ? meeting.transcriptRevision : nil,

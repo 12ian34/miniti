@@ -23,6 +23,51 @@ final class VoicePrintTests: XCTestCase {
         var v = [Float](repeating: 0, count: dims); v[i] = 1; return v
     }
 
+    func testHeldVoiceLearningRejectsChangedIdentityAndUnconfirmedNames() async throws {
+        for scenario in ["confirmed", "calendar", "calendar fragment", "calendar conflict", "calendar second identity", "new meeting", "account change", "rename", "disconnect", "opt out", "uncertain", "ai only"] {
+            let state = AppState()
+            let oldSelf = state.voicePrintSelfEnabled, oldOthers = state.voicePrintOthersEnabled
+            let oldSeparation = state.onDeviceSpeakerSeparationEnabled
+            state.voicePrintSelfEnabled = false; state.voicePrintOthersEnabled = true; state.onDeviceSpeakerSeparationEnabled = true
+            defer { state.voicePrintSelfEnabled = oldSelf; state.voicePrintOthersEnabled = oldOthers; state.onDeviceSpeakerSeparationEnabled = oldSeparation }
+            let meeting = Meeting(title: "voice identity fixture")
+            let attendee = MeetingAttendee(email: "sarah@example.com", displayName: "Sarah Chen", domain: "example.com", responseStatus: "accepted", isOrganizer: false, isSelf: false)
+            meeting.attendees = [attendee]
+            meeting.setSpeakerAttendee(id: "0", attendee: attendee)
+            if scenario == "ai only" { meeting.speakerNameEvidence = ["0": "introduction"] }
+            state.currentMeeting = meeting
+            state.liveSpeakerNames = meeting.speakerNames
+            if scenario.hasPrefix("calendar") {
+                meeting.speakerNameEvidence = ["0": "calendar"]
+                state.liveSegments = (0..<5).map { .init(id: UUID(), text: "final utterance", speaker: 0, timestamp: Double($0), isFinal: true, source: .system) }
+                if scenario == "calendar fragment" || scenario == "calendar second identity" {
+                    for index in 0..<(scenario == "calendar fragment" ? 1 : 5) {
+                        state.liveSegments.append(.init(id: UUID(), text: "other utterance", speaker: 1, timestamp: Double(index + 5), isFinal: true, source: .system))
+                    }
+                }
+                if scenario == "calendar conflict" { state.liveSpeakerNameSuggestions = ["0": "Different person"] }
+            }
+            let gate = VoiceLearningTestGate()
+            let collector = VoicePrintCollector { _ in await gate.vector() }
+            collector.noteAudio(source: .system, samples: [Float](repeating: 0.2, count: 16000 * 24))
+            collector.noteFrames(source: .system, startFrame: 0, dominant: [UInt8](repeating: 0, count: 2400), exclusive: [Bool](repeating: true, count: 2400))
+            let store = VoicePrintStore(root: root.appendingPathComponent(scenario))
+            let task = try XCTUnwrap(state.finishVoiceLearning(collector: collector, map: [.system: [0: 0]], store: store))
+            switch scenario {
+            case "new meeting": state.currentMeeting = Meeting(title: "replacement")
+            case "account change": state.clientAuthManager = TestSupport.enrolledAuthManager(session: TestSupport.stubbedSession())
+            case "rename": state.setLiveSpeakerName(id: 0, name: "Someone else")
+            case "disconnect": state.deepgramService?.disconnect()
+            case "opt out": state.voicePrintOthersEnabled = false
+            case "uncertain": collector.invalidate()
+            default: break
+            }
+            await gate.release()
+            await task.value
+            XCTAssertEqual(store.others.count, ["confirmed", "calendar", "calendar fragment"].contains(scenario) ? 1 : 0, scenario)
+        }
+    }
+
     func testVoiceModelStatusSeparatesEnabledPreferencesFromLoadedState() {
         for choices in [(true, true), (true, false), (false, true)] {
             let waiting = VoiceModelStatusCopy.text(yourVoice: choices.0, rememberVoices: choices.1,
@@ -163,5 +208,20 @@ final class VoicePrintTests: XCTestCase {
         let payload = try JSONEncoder().encode(WebhookService.payloadFromMeeting(meeting))
         XCTAssertFalse(String(decoding: payload, as: UTF8.self).lowercased().contains("voice"))
         XCTAssertFalse(meeting.fullMeetingAsMarkdown().lowercased().contains("voice print"))
+    }
+}
+
+
+private actor VoiceLearningTestGate {
+    private var released = false
+    private var pending: [CheckedContinuation<[Float], Never>] = []
+    func vector() async -> [Float] {
+        if released { return [1, 0, 0, 0] }
+        return await withCheckedContinuation { pending.append($0) }
+    }
+    func release() {
+        released = true
+        for continuation in pending { continuation.resume(returning: [1, 0, 0, 0]) }
+        pending.removeAll()
     }
 }

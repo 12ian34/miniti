@@ -20,6 +20,18 @@ final class MeetingSyncDocumentTests: XCTestCase {
         context = ModelContext(container)
     }
 
+    func testSpeakerIdentityEvidenceIsOptionalAndPreservedWithoutPromotingOldNames() throws {
+        let original = sampleMeeting()
+        original.speakerNameEvidence = ["0": "calendar", "1": "future"]
+        let doc = MeetingSyncDocument.encode(original, segments: original.segments)
+        let copy = MeetingSyncDocument.makeMeeting(try XCTUnwrap(MeetingSyncDocument.decode(doc)), in: context)
+        XCTAssertEqual(copy.speakerNameEvidence, original.speakerNameEvidence)
+        var old = doc; old.removeValue(forKey: "speaker_name_evidence")
+        MeetingSyncDocument.apply(try XCTUnwrap(MeetingSyncDocument.decode(old)), to: copy, in: context, replaceSegments: true)
+        XCTAssertTrue(copy.speakerNameEvidence.isEmpty)
+        XCTAssertEqual(copy.speakerNames, original.speakerNames)
+    }
+
     func testOptionalLanguageEvidenceRoundTripsWithoutChangingTextOrSummaryLanguage() throws {
         let original = sampleMeeting()
         original.language = "en"

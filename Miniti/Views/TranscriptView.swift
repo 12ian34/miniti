@@ -490,12 +490,14 @@ struct TranscriptView: View {
             onCancel: {
                 renamingSpeaker = nil
             },
+            nameIsInferred: appState.currentMeeting?.speakerNameEvidence[key] == SpeakerNameEvidence.calendar.rawValue,
             currentEmail: appState.currentMeeting?.speakerEmail(for: key),
             attendees: appState.currentMeeting?.attendees ?? [],
             onPickAttendee: { attendee in
                 appState.setLiveSpeakerAttendee(id: speakerID, attendee: attendee)
                 renamingSpeaker = nil
             },
+            nameSuggestion: appState.liveSpeakerNameSuggestions[key],
             suggestion: appState.livePrintSuggestions[key],
             onConfirmSuggestion: {
                 appState.confirmVoicePrintSuggestion(speakerID: speakerID)
@@ -1426,11 +1428,13 @@ struct RenameSpeakerView: View {
     var onMarkAllMicAsSelf: (() -> Void)? = nil
     let onCancel: () -> Void
     /// The email this speaker resolves to (picked or matched), shown under the name.
+    var nameIsInferred: Bool = false
     var currentEmail: String? = nil
     /// Calendar attendees offered as one-tap names; empty when the meeting has none.
     var attendees: [MeetingAttendee] = []
     var onPickAttendee: ((MeetingAttendee) -> Void)? = nil
     /// A remembered voice that sounds like this speaker but not confidently enough to apply alone.
+    var nameSuggestion: String? = nil
     var suggestion: VoicePrintSuggestion? = nil
     var onConfirmSuggestion: (() -> Void)? = nil
     var onDismissSuggestion: (() -> Void)? = nil
@@ -1470,11 +1474,15 @@ struct RenameSpeakerView: View {
 
             Text(currentName == nil
                  ? "automatic name will appear when detected."
-                 : "currently: \(currentName!)" + (currentEmail.map { " · \($0)" } ?? ""))
+                 : (nameIsInferred ? "from calendar: \(currentName!)" : "currently: \(currentName!)") + (currentEmail.map { " · \($0)" } ?? ""))
                 .font(.system(size: 10, weight: .regular, design: .default))
                 .foregroundStyle(ColorPalette.Text.dim)
                 .lineLimit(2)
 
+            if let nameSuggestion {
+                Button("Use suggested name: \(nameSuggestion)") { onSave(nameSuggestion) }
+                    .font(.caption).foregroundStyle(ColorPalette.Text.primary)
+            }
             if let suggestion, let onConfirmSuggestion {
                 VStack(alignment: .leading, spacing: 4) {
                     Text("sounds like \(suggestion.displayName)")

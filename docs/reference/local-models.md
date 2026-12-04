@@ -22,6 +22,8 @@ Shipped 3.2.0, Your voice and Remember voices both default off and depend on loc
 
 Current code matches at 0.60, offers confirmation from 0.45, requires 10 seconds of own speech to match and 20 to learn, with history weight capped at 10 meetings. Own-speech collection uses 6-second windows off the audio thread. Preserve self-first, one-to-one matches and print names protected from GPT/Jev overwrites. The [voice-print record](../archive/voice-prints-plan.md) retains the evaluation protocol and Watch phone processing details. T13 quality/privacy evaluation is future work; a small corpus is not universal accuracy evidence.
 
+Local 3.12 candidate: guest learning requires explicit attendee confirmation, a confident existing print, or a validated one-person calendar meeting with one stable remote identity. AI names and self-introductions alone do not enroll guests. Short diarizer fragments retain the calendar default; sustained competing identities or contradictory evidence prevent calendar-only learning. The collector rechecks captured meeting/account/identity authority before merging. Optional saved name evidence is separate from labels and emails; absent legacy evidence grants no learning authority. See the [SN1 implementation checkpoint](../releases/3.12.0.md#sn1-speaker-identity-and-voice-learning) for tests and outstanding acceptance.
+
 ## Jev
 
 Managed attendee speaker naming and Sales nudge shipped default off in 2.10.0. Backend pins `jev-1.13.0`; the client sends bounded windows only when enabled, with GPT/phrase fallback. No generated prose, no call on every finalized segment, no replacement of lifecycle/Coaching policy. No beta label. Preserve transcript-supported-name validation and suggestion-only behavior.

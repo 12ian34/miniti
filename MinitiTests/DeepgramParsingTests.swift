@@ -25,6 +25,8 @@ final class DeepgramParsingTests: XCTestCase {
             XCTAssertEqual(parsed.update.languageEvidenceRaw, evidence)
             XCTAssertEqual(parsed.update.languageCodeRaw ?? "", code)
             XCTAssertEqual(parsed.segments.first?.languageEvidenceRaw, evidence)
+            XCTAssertNotNil(parsed.segments.first?.finalResultID)
+            XCTAssertEqual(Set(parsed.segments.compactMap(\.finalResultID)).count, 1)
         }
     }
 

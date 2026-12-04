@@ -982,6 +982,7 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
         let channelIndex: Int?
         /// Explicit capture source for this segment.
         let source: TranscriptSource
+        var finalResultID: UUID? = nil
         var languageCodeRaw: String? = nil
         var languageEvidenceRaw: String? = nil
     }
@@ -1908,9 +1909,13 @@ final class DeepgramService: NSObject, ObservableObject, URLSessionWebSocketDele
             speakerSeparationUnavailable: separationUnavailable,
             speakerTimelineID: speakerTimeline?.id
         )
+        let resultID = UUID()
+        let taggedSegments = segments.map { segment in
+            var segment = segment; segment.finalResultID = resultID; return segment
+        }
         return .transcript(ProcessedTranscript(
             update: update,
-            segments: segments,
+            segments: taggedSegments,
             segmentationState: nextState,
             identityState: nextIdentityState,
             deepgramIsFinal: deepgramIsFinal,

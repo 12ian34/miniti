@@ -503,6 +503,7 @@ struct MeetingDetail_iOS: View {
                 onCancel: {
                     renamingSpeaker = nil
                 },
+                nameIsInferred: meeting.speakerNameEvidence[key] == SpeakerNameEvidence.calendar.rawValue,
                 currentEmail: meeting.speakerEmail(for: key),
                 attendees: meeting.attendees,
                 onPickAttendee: { attendee in
