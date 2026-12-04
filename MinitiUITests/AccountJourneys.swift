@@ -3943,6 +3943,28 @@ final class AccountJourneys: XCTestCase {
 
     #endif
 
+    func testHistorySearchPublishesSettledResultsAndEmptyState() {
+        #if os(macOS)
+        launch("homeKeyboard", screenshotScene: "history-page")
+        let field = app.textFields["Search meetings"]
+        #else
+        launch("first", screenshotScene: "history")
+        openHistory()
+        let field = app.searchFields.firstMatch
+        if !field.isHittable { app.swipeDown() }
+        #endif
+        XCTAssertTrue(field.waitForExistence(timeout: 10), app.debugDescription)
+        field.clickOrTap()
+        field.typeText("Halcyon")
+        let match = app.descendants(matching: .any).matching(NSPredicate(format: "label CONTAINS 'Halcyon Labs: discovery call'")).firstMatch
+        XCTAssertTrue(match.waitForExistence(timeout: 10), app.debugDescription)
+        captureAppScreen("History settled search results")
+        field.typeText(" zzmissing312")
+        let empty = app.staticTexts.matching(NSPredicate(format: "label ==[c] 'no meetings match' OR value ==[c] 'no meetings match'")).firstMatch
+        XCTAssertTrue(empty.waitForExistence(timeout: 10), app.debugDescription)
+        captureAppScreen("History settled empty search")
+    }
+
     func testRecordStopHistoryPreservesFinalWordsOnce() {
         launch()
         app.buttons["account.continueAnonymous"].clickOrTap()

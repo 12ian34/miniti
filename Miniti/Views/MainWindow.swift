@@ -170,6 +170,7 @@ struct MainWindow: View {
     @State private var historyPageOrder: [UUID] = []
     @State private var isHistoryPageSearchFocused = false
     @State private var searchDebounceTask: Task<Void, Never>?
+    @StateObject private var searchStore = MeetingSearchStore()
     @State private var navigationHistory = MainNavigationHistory(current: .home)
     @State private var isApplyingNavigationHistory = false
     @State private var navigationSwipeProgress: CGFloat = 0
@@ -203,7 +204,13 @@ struct MainWindow: View {
 
     private var searchResults: [MeetingSearchResult] {
         guard isSearchActive, !debouncedSearchText.isEmpty else { return [] }
-        return MeetingSearchResult.search(query: debouncedSearchText, in: historicalMeetings)
+        return searchStore.results(in: historicalMeetings)
+    }
+
+    private var searchRevision: Int {
+        var hash = Hasher(); hash.combine(isSearchActive); hash.combine(debouncedSearchText)
+        if isSearchActive { hash.combine(MeetingSearchStore.revision(for: historicalMeetings)) }
+        return hash.finalize()
     }
 
     private var displayedMeetings: [Meeting] {
@@ -416,6 +423,9 @@ struct MainWindow: View {
                 onForward: navigateForward
             )
         )
+        .task(id: searchRevision) {
+            await searchStore.search(query: isSearchActive ? debouncedSearchText : "", meetings: historicalMeetings, debounce: false)
+        }
         .onAppear {
             initializeIfNeeded()
             refreshMeetings()
@@ -494,6 +504,7 @@ struct MainWindow: View {
             }
         }
         .onDisappear {
+            searchStore.invalidate()
             searchDebounceTask?.cancel()
         }
         .onReceive(NotificationCenter.default.publisher(for: .minitiGoogleOAuthCallback)) { notification in
@@ -4560,7 +4571,8 @@ struct HistoryPageView: View {
     @State private var query = ""
     @State private var debouncedQuery = ""
     /// Computed once per settled query, not on every render: the search reads transcripts.
-    @State private var results: [MeetingSearchResult] = []
+    @StateObject private var searchStore = MeetingSearchStore()
+    private var results: [MeetingSearchResult] { searchStore.results(in: meetings) }
     @State private var managingFolders = false
     @State private var previewingOrganisation = false
     @AppStorage("history.organisePromptDismissedAtUnfiled") private var organisePromptDismissedAt = 0
@@ -4585,8 +4597,10 @@ struct HistoryPageView: View {
         meetings.lazy.filter { appState.meetingFolders.folder($0.folderID) == nil && $0.endTime != nil }.count
     }
 
-    private func refreshResults() {
-        results = debouncedQuery.isEmpty ? [] : MeetingSearchResult.search(query: debouncedQuery, in: meetings)
+    private var searchRevision: Int {
+        var hash = Hasher(); hash.combine(query)
+        if !query.isEmpty { hash.combine(MeetingSearchStore.revision(for: meetings)) }
+        return hash.finalize()
     }
 
     private var sections: [(title: String, meetings: [Meeting])] {
@@ -4647,14 +4661,12 @@ struct HistoryPageView: View {
         }
         .frame(maxWidth: .infinity, maxHeight: .infinity)
         .background(ColorPalette.Background.primary)
-        .task(id: query) {
+        .task(id: searchRevision) {
             let trimmed = query.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty { try? await Task.sleep(nanoseconds: 200_000_000) }
+            await searchStore.search(query: trimmed, meetings: meetings)
             guard !Task.isCancelled else { return }
             debouncedQuery = trimmed
-            refreshResults()
         }
-        .onChange(of: meetings.map(\.id)) { _, _ in if !debouncedQuery.isEmpty { refreshResults() } }
         .onChange(of: searchFocusRequest) { _, _ in searchFocused = true }
         .onChange(of: searchFocused) { _, focused in onSearchFocusChange(focused) }
         .onChange(of: orderedVisibleIDs) { _, ids in onVisibleMeetingsChange(ids) }
@@ -4829,7 +4841,7 @@ struct HistoryPageView: View {
                             action: { onOpen(meeting.id) },
                             onTogglePin: { onTogglePin(meeting) },
                             onDelete: {
-                                results.removeAll { $0.meeting.id == meeting.id }
+                                searchStore.invalidate()
                                 onDelete(meeting)
                             }
                         )

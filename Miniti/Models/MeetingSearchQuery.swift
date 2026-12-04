@@ -9,13 +9,13 @@ import Foundation
 /// `key:value` is just a word, so an email with a colon never breaks a query. The people
 /// and date menus insert these same tokens, so the typed text stays the single source of
 /// truth for the search.
-struct MeetingSearchQuery: Equatable {
-    enum Scope: String, CaseIterable {
+struct MeetingSearchQuery: Equatable, Sendable {
+    enum Scope: String, CaseIterable, Sendable {
         case transcript, notes, summary, title
     }
 
     /// Inclusive `start`, exclusive `end`; either side may be open.
-    struct DateRange: Equatable {
+    struct DateRange: Equatable, Sendable {
         var start: Date?
         var end: Date?
 
@@ -46,6 +46,7 @@ struct MeetingSearchQuery: Equatable {
 
     var hasFilters: Bool { !people.isEmpty || !titles.isEmpty || !devices.isEmpty || dateRange != nil }
     var isEmpty: Bool { words.isEmpty && !hasFilters }
+    var needsTranscript: Bool { !words.isEmpty && (scope == .transcript || (scope == nil && words.contains { $0.count >= 3 })) }
 
     static let filterKeys: Set<String> = ["with", "title", "from", "on", "after", "before", "last", "in"]
     /// Non-device `from:` value: meetings imported from Granola.

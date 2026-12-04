@@ -1067,6 +1067,70 @@ struct MeetingSearchResult {
     /// Nil when only plain words matched (the snippet explains those).
     var context: String? = nil
 
+    /// Immutable values only: detached matching never faults or reads a SwiftData model.
+    struct Document: Sendable {
+        let id: UUID
+        let title: String
+        let startTime: Date
+        let calendarEventTitle: String?
+        let attendees: [MeetingAttendee]
+        let speakerNames: [String: String]
+        let recordingDevice: RecordingDevice?
+        let externalSource: String?
+        let provenanceDisplayName: String?
+        let topics: [String]
+        let notes: String
+        let summaryText: String?
+        let actionItems: [String]
+        let discussionFlow: [String]
+        let meddpiccMetrics: String?
+        let meddpiccEconomicBuyer: String?
+        let meddpiccDecisionCriteria: String?
+        let meddpiccDecisionProcess: String?
+        let meddpiccPaperProcess: String?
+        let meddpiccIdentifiedPain: String?
+        let meddpiccChampion: String?
+        let meddpiccCompetition: String?
+        let templateSections: [String: String]
+        let transcript: String
+        let hasTranscript: Bool
+        init(_ meeting: Meeting, includeTranscript: Bool = true) {
+            id = meeting.id
+            title = meeting.title
+            startTime = meeting.startTime
+            calendarEventTitle = meeting.calendarEventTitle
+            attendees = meeting.attendees
+            speakerNames = meeting.speakerNames
+            recordingDevice = meeting.recordingDevice
+            externalSource = meeting.externalSource
+            provenanceDisplayName = meeting.provenanceDisplayName
+            topics = meeting.topics
+            notes = meeting.notes
+            summaryText = meeting.summaryText
+            actionItems = meeting.actionItems
+            discussionFlow = meeting.discussionFlow
+            meddpiccMetrics = meeting.meddpiccMetrics
+            meddpiccEconomicBuyer = meeting.meddpiccEconomicBuyer
+            meddpiccDecisionCriteria = meeting.meddpiccDecisionCriteria
+            meddpiccDecisionProcess = meeting.meddpiccDecisionProcess
+            meddpiccPaperProcess = meeting.meddpiccPaperProcess
+            meddpiccIdentifiedPain = meeting.meddpiccIdentifiedPain
+            meddpiccChampion = meeting.meddpiccChampion
+            meddpiccCompetition = meeting.meddpiccCompetition
+            templateSections = meeting.templateSections
+            hasTranscript = includeTranscript
+            transcript = includeTranscript ? MeetingSearchResult.transcriptText(for: meeting) : ""
+        }
+    }
+
+    struct Hit: Sendable {
+        let meeting: Document
+        let score: Int
+        let snippet: String?
+        let matchCount: Int
+        let context: String?
+    }
+
     // Field weights: the title and the people on the call are what someone remembers,
     // the transcript is the last resort.
     private static let titleWeight = 100
@@ -1090,8 +1154,17 @@ struct MeetingSearchResult {
         calendar: Calendar = .current
     ) -> [MeetingSearchResult] {
         guard !query.isEmpty else { return [] }
+        let byID = Dictionary(meetings.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return searchSnapshot(query: query, documents: meetings.map { Document($0, includeTranscript: query.needsTranscript) }, now: now, calendar: calendar).compactMap { hit in
+            guard let meeting = byID[hit.meeting.id] else { return nil }
+            return MeetingSearchResult(meeting: meeting, score: hit.score, snippet: hit.snippet, matchCount: hit.matchCount, context: hit.context)
+        }
+    }
 
-        let results: [MeetingSearchResult] = meetings.compactMap { meeting in
+    static func searchSnapshot(query: MeetingSearchQuery, documents: [Document], now: Date = Date(), calendar: Calendar = .current) -> [Hit] {
+        guard !query.isEmpty else { return [] }
+
+        let results: [Hit] = documents.compactMap { meeting in
             // Filters first: cheap, and they decide membership.
             if let range = query.dateRange, !range.contains(meeting.startTime) { return nil }
             let attendees = meeting.attendees
@@ -1143,7 +1216,7 @@ struct MeetingSearchResult {
                 context = parts.joined(separator: " · ")
             }
 
-            return MeetingSearchResult(
+            return Hit(
                 meeting: meeting,
                 score: score + recencyBoost,
                 snippet: bestSnippet,
@@ -1187,7 +1260,7 @@ struct MeetingSearchResult {
 
     private static func matchWord(
         _ word: String,
-        in meeting: Meeting,
+        in meeting: Document,
         attendees: [MeetingAttendee],
         speakerNames: [String],
         scope: MeetingSearchQuery.Scope?
@@ -1234,7 +1307,7 @@ struct MeetingSearchResult {
         }
         // Transcript only for words of 3+ characters, as before, unless it was asked for.
         if scopeTranscript, word.count >= 3 || scope == .transcript {
-            hit(transcriptText(for: meeting), weight: transcriptWeight)
+            hit(meeting.transcript, weight: transcriptWeight)
         }
         return out
     }
@@ -1296,6 +1369,97 @@ struct MeetingSearchResult {
         if contextStart > 0 { snippet = "…" + snippet }
         if endIdx < clean.endIndex { snippet += "…" }
         return snippet
+    }
+}
+
+/// One settled query/revision result per surface. Snapshot extraction yields between
+/// small batches; matching works only on Sendable values off the main actor.
+@MainActor
+final class MeetingSearchStore: ObservableObject {
+    @Published private(set) var hits: [MeetingSearchResult.Hit] = []
+    private var generation = UUID()
+    private var documents: [UUID: (revision: Int, value: MeetingSearchResult.Document)] = [:]
+    private(set) var maximumSnapshotBatchMS: Double = 0
+
+    static func revision(for meetings: [Meeting]) -> Int {
+        var hash = Hasher()
+        for meeting in meetings { hash.combine(revision(for: meeting)) }
+        return hash.finalize()
+    }
+
+    private static func revision(for meeting: Meeting) -> Int {
+        var hash = Hasher()
+        hash.combine(meeting.id)
+        hash.combine(meeting.title)
+        hash.combine(meeting.startTime)
+        hash.combine(meeting.calendarEventTitle)
+        hash.combine(meeting.attendeesJSON)
+        hash.combine(meeting.speakerNamesJSON)
+        hash.combine(meeting.recordedOnRaw)
+        hash.combine(meeting.externalSource)
+        hash.combine(meeting.topics)
+        hash.combine(meeting.notes)
+        hash.combine(meeting.summaryText)
+        hash.combine(meeting.actionItems)
+        hash.combine(meeting.discussionFlow)
+        hash.combine(meeting.meddpiccMetrics)
+        hash.combine(meeting.meddpiccEconomicBuyer)
+        hash.combine(meeting.meddpiccDecisionCriteria)
+        hash.combine(meeting.meddpiccDecisionProcess)
+        hash.combine(meeting.meddpiccPaperProcess)
+        hash.combine(meeting.meddpiccIdentifiedPain)
+        hash.combine(meeting.meddpiccChampion)
+        hash.combine(meeting.meddpiccCompetition)
+        hash.combine(meeting.templateSectionsJSON)
+        hash.combine(meeting.transcriptRevision)
+        hash.combine(meeting.isPinned)
+        return hash.finalize()
+    }
+
+    func invalidate() { generation = UUID(); hits = [] }
+
+    func search(query: String, meetings: [Meeting], debounce: Bool = true, now: Date = Date(), calendar: Calendar = .current) async {
+        let token = UUID(); generation = token
+        let parsed = MeetingSearchQuery.parse(query, now: now, calendar: calendar)
+        guard !parsed.isEmpty else { hits = []; return }
+        // Capture identities before suspending; deleted models are checked before use.
+        let input = meetings.map { ($0.id, $0) }
+        if debounce { try? await Task.sleep(for: .milliseconds(180)) }
+        guard !Task.isCancelled, generation == token else { return }
+        let liveIDs = Set(input.map { $0.0 })
+        documents = documents.filter { liveIDs.contains($0.key) }
+        var snapshot: [MeetingSearchResult.Document] = []
+        var batchStarted = Date()
+        for (index, pair) in input.enumerated() {
+            guard !Task.isCancelled, generation == token else { return }
+            let (id, meeting) = pair
+            guard meeting.modelContext != nil, !meeting.isDeleted else { continue }
+            let key = Self.revision(for: meeting)
+            if documents[id]?.revision != key || (parsed.needsTranscript && documents[id]?.value.hasTranscript != true) {
+                documents[id] = (key, MeetingSearchResult.Document(meeting, includeTranscript: parsed.needsTranscript))
+            }
+            if let document = documents[id]?.value { snapshot.append(document) }
+            if index % 12 == 11 {
+                maximumSnapshotBatchMS = max(maximumSnapshotBatchMS, Date().timeIntervalSince(batchStarted) * 1_000)
+                await Task.yield()
+                batchStarted = Date()
+            }
+        }
+        maximumSnapshotBatchMS = max(maximumSnapshotBatchMS, Date().timeIntervalSince(batchStarted) * 1_000)
+        let frozen = snapshot
+        let matched = await Task.detached(priority: .userInitiated) {
+            MeetingSearchResult.searchSnapshot(query: parsed, documents: frozen, now: now, calendar: calendar)
+        }.value
+        guard !Task.isCancelled, generation == token else { return }
+        hits = matched
+    }
+
+    func results(in meetings: [Meeting]) -> [MeetingSearchResult] {
+        let live = Dictionary(meetings.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
+        return hits.compactMap { hit in
+            guard let meeting = live[hit.meeting.id] else { return nil }
+            return MeetingSearchResult(meeting: meeting, score: hit.score, snippet: hit.snippet, matchCount: hit.matchCount, context: hit.context)
+        }
     }
 }
 

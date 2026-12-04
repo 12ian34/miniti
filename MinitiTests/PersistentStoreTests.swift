@@ -343,9 +343,9 @@ final class PersistentStoreTests: XCTestCase {
     }
 }
 
-// Stored declarations and initializers copied verbatim from released 3.11.0
+// Stored declarations and initializers copied (blank whitespace normalized) from released 3.11.0
 // 9b86e70a:Miniti/Models/Meeting.swift. Computed helpers are deliberately omitted.
-// Snapshot SHA256: d29e505d3e75fa5e1de05437266a6d8e0c8351ed11c45a0304c84d594985d015
+// Snapshot SHA256: d83bd2683d79a996fbb4d8348d468c7c949110c9df6949c8bd70cc87e2e78d2a
 private enum ReleasedStore311 {
 @Model
 final class Meeting {
@@ -379,10 +379,10 @@ final class Meeting {
     var transcriptRevision: Int = 0
     var isPinned: Bool = false
     var insightsUpdatedAt: Date?
-    
+
     var managedSessionId: String?
     var language: String = "en"
-    
+
     var folderID: UUID?
     var folderManual: Bool?
     var folderLocalOnly: Bool?
@@ -406,7 +406,7 @@ final class Meeting {
     /// and carried through the cloud as `recorded_on`. Nil for meetings from before 3.1.0,
     /// which the device filter therefore never matches.
     var recordedOnRaw: String?
-    
+
     // MEDDPICC fields
     var meddpiccMetrics: String?
     var meddpiccEconomicBuyer: String?
@@ -416,7 +416,7 @@ final class Meeting {
     var meddpiccIdentifiedPain: String?
     var meddpiccChampion: String?
     var meddpiccCompetition: String?
-    
+
     // Suggested questions (JSON-encoded [SuggestedQuestion])
     var suggestedQuestionsJSON: String?
 
@@ -482,7 +482,7 @@ final class Meeting {
     var syncStateRaw: String?
     /// Fields from another client (Linux) this build does not model, echoed back untouched.
     var syncExtraJSON: String?
-    
+
     init(
         id: UUID = UUID(),
         title: String = "new",

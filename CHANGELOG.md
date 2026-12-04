@@ -2,6 +2,8 @@
 
 ### Unreleased - v3.12.0
 
+- improvement: history search stays responsive while searching large libraries.
+
 - improvement: finalized transcript is saved every five seconds during recording.
 
 - new: (macOS and iOS) change transcription language during a meeting without starting a new recording

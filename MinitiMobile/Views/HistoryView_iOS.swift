@@ -7,13 +7,20 @@ struct HistoryView_iOS: View {
     @EnvironmentObject private var appState: AppState
     @Query(sort: \Meeting.startTime, order: .reverse) private var meetings: [Meeting]
     @State private var searchText = ""
+    @StateObject private var searchStore = MeetingSearchStore()
     @State private var isFilterSheetPresented = false
     /// Programmatic detail route. Rows still push their own detail views; screenshot
     /// mode uses this to land on a seeded meeting without a tap.
     @State private var detailPath: [UUID] = ScreenshotMode.current?.opensSavedMeeting == true ? [ScreenshotMode.savedMeetingID] : []
     
     private var searchResults: [MeetingSearchResult] {
-        MeetingSearchResult.search(query: searchText, in: Array(meetings))
+        searchStore.results(in: meetings)
+    }
+
+    private var searchRevision: Int {
+        var hash = Hasher(); hash.combine(searchText)
+        if !searchText.isEmpty { hash.combine(MeetingSearchStore.revision(for: meetings)) }
+        return hash.finalize()
     }
 
     var filteredMeetings: [Meeting] {
@@ -44,11 +51,8 @@ struct HistoryView_iOS: View {
             !calendar.isDateInYesterday($0.startTime) &&
             calendar.isDate($0.startTime, equalTo: Date(), toGranularity: .weekOfYear)
         }
-        let older = unpinned.filter { meeting in
-            !today.contains(where: { $0.id == meeting.id }) &&
-            !yesterday.contains(where: { $0.id == meeting.id }) &&
-            !week.contains(where: { $0.id == meeting.id })
-        }
+        let recent = Set((today + yesterday + week).map(\.id))
+        let older = unpinned.filter { !recent.contains($0.id) }
         if !today.isEmpty { sections.append(("Today", today)) }
         if !yesterday.isEmpty { sections.append(("Yesterday", yesterday)) }
         if !week.isEmpty { sections.append(("This week", week)) }
@@ -98,6 +102,9 @@ struct HistoryView_iOS: View {
             .navigationTitle("History")
             .navigationBarTitleDisplayMode(.inline)
             .searchable(text: $searchText, prompt: "Search meetings...")
+            .task(id: searchRevision) {
+                await searchStore.search(query: searchText, meetings: meetings)
+            }
             .toolbar {
                 ToolbarItem(placement: .topBarTrailing) {
                     Button {

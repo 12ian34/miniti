@@ -1,8 +1,8 @@
 # Large-history responsiveness and sustained-session budgets
 
-Current release checkpoint, 2026-12-04: assigned to [3.12.0](../releases/3.12.0.md), after its first language/shortcut work. Planning only; this package is not implemented. Original package/stage IDs and acceptance remain below. The [current 3.12 contract](../releases/3.12.0.md#current-account-and-registry-contract) owns compatibility and activation; older release-stage labels below are historical inputs.
+Current release checkpoint, 2026-12-04: assigned to [3.12.0](../releases/3.12.0.md), after its first language/shortcut work. HP1 History search is implemented locally; focused tests and measurements are recorded in the release checklist. Sustained-session and final native acceptance remain open. Original package/stage IDs and acceptance remain below. The [current 3.12 contract](../releases/3.12.0.md#current-account-and-registry-contract) owns compatibility and activation; older release-stage labels below are historical inputs.
 
-Status: selected for 3.12.0, not implemented. Reconciled 2026-10-27. Priority is in [the roadmap](../roadmap.md). This is a bounded deliverable, not an ongoing maintenance programme. Scope is selected; runtime evidence remains pending.
+Status: HP1 partially implemented locally for 3.12.0; not released. Reconciled 2026-10-27. Priority is in [the roadmap](../roadmap.md). This is a bounded deliverable, not an ongoing maintenance programme. Scope is selected; runtime evidence remains pending.
 
 Proposed split on 2026-11-11 (decision S-2): HP1, budgets, History search snapshot, long-session baseline and measured fixes, for 3.10.0; HP2, the design-system consolidation below, stays later. Update 2026-11-15 (Ian): the split stands, HP1 is not in 3.10.0 and was confirmed for 3.11.0 (Ian, 2026-11-16) and moved to 3.12.0 by Ian later the same day; not started. Slices: [3.10.0 checklist](../releases/3.10.0.md#hp1-history-and-long-session-budgets-proposed).
 
@@ -32,3 +32,10 @@ Set explicit measured budgets before optimization; demonstrate stable resource b
 ## Release contract
 
 Record before/after evidence and run the affected backend checks and both Apple bundles for shared client changes. Update current reference docs and the per-platform release record. Preserve existing data and compatible old clients. Shared backend changes require Linux tracking. No deployment is authorized by this document. Close the whole stated scope when shipped; unrelated discoveries become separate roadmap items.
+
+
+## Local History search, 2026-12-04
+
+Mac sidebar/History and iOS History use a shared per-surface result store. Queries debounce; model values are copied in bounded batches, and matching/ranking runs on immutable Sendable values off the main actor. A revision key invalidates changed content; superseded queries cannot publish. Deleted IDs are filtered before mapping results back to current models. Title/person/date-only queries avoid transcript loading; transcript search uses the existing revision cache. iOS grouping uses ID sets instead of repeated membership scans. No persisted index or query grammar change. HP2 extraction remains deferred.
+
+The [release checklist](../releases/3.12.0.md#hp1-history-search-snapshot) owns measurements and runtime limitations. The existing search acceptance suite preserves scores/snippets/filter semantics; the added asynchronous tests cover cancellation, edits, deletion, lazy transcript loading and parity. This is a main-thread responsiveness change, not a claim of lower total CPU or completion of long-session thermal/battery acceptance.

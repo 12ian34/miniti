@@ -324,6 +324,67 @@ final class MeetingSearchTests: XCTestCase {
         XCTAssertEqual(people.first?.token, "with:\"Sasha Petrov\"")
     }
 
+    @MainActor
+    func testSnapshotSearchRejectsSupersededQueriesAndRefreshesEdits() async throws {
+        let first = makeMeeting(title: "Alpha review", start: Self.now, transcript: ["budget forecast"])
+        let second = makeMeeting(title: "Beta review", start: Self.now.addingTimeInterval(-100), transcript: ["roadmap"])
+        try context.save()
+        let store = MeetingSearchStore()
+        let stale = Task { await store.search(query: "alpha", meetings: [first, second]) }
+        await Task.yield()
+        await store.search(query: "beta", meetings: [first, second], debounce: false)
+        await stale.value
+        XCTAssertEqual(store.results(in: [first, second]).map(\.meeting.id), [second.id])
+        second.notes = "contract renewal"
+        await store.search(query: "in:notes renewal", meetings: [first, second], debounce: false)
+        XCTAssertEqual(store.results(in: [first, second]).map(\.meeting.id), [second.id])
+        // A published hit carries values, never a fault into a deleted model.
+        context.delete(second); try context.save()
+        XCTAssertTrue(store.results(in: [first]).isEmpty)
+        await store.search(query: "", meetings: [first], debounce: false)
+        XCTAssertTrue(store.hits.isEmpty)
+    }
+
+    @MainActor
+    func testTitleOnlySnapshotDoesNotLoadTranscriptThenTextSearchCanLoadIt() async throws {
+        let meeting = makeMeeting(title: "Alpha review", start: Self.now, transcript: ["budget forecast"])
+        try context.save()
+        let store = MeetingSearchStore()
+        await store.search(query: "title:alpha", meetings: [meeting], debounce: false)
+        XCTAssertEqual(store.hits.count, 1)
+        XCTAssertFalse(MeetingSearchResult.isTranscriptCached(meeting))
+        await store.search(query: "in:transcript forecast", meetings: [meeting], debounce: false)
+        XCTAssertEqual(store.hits.count, 1)
+        XCTAssertTrue(MeetingSearchResult.isTranscriptCached(meeting))
+    }
+
+    @MainActor
+    func testSnapshotHistoryBenchmarkAndFilterParity() async throws {
+        for count in [10, 100, 1_000] {
+            let meetings = (0..<count).map { index in
+                makeMeeting(title: "Project meeting \(index)", start: Self.now.addingTimeInterval(Double(-index * 3600)),
+                    attendees: [attendee("Sasha Petrov", "sasha@acme.com")],
+                    transcript: (0..<20).map { "Agenda \($0): discuss the forecast, budget and next steps for project \(index)." })
+            }
+            try context.save()
+            let store = MeetingSearchStore()
+            var elapsed: [Double] = []
+            for query in ["in:transcript forecast", "with:sasha forecast", "title:project", "last:7d budget", "\"next steps\""] {
+                let began = Date()
+                await store.search(query: query, meetings: meetings, debounce: false, now: Self.now, calendar: Self.utc)
+                elapsed.append(Date().timeIntervalSince(began) * 1_000)
+                let expected = run(query, meetings)
+                let actual = store.results(in: meetings)
+                XCTAssertEqual(actual.map(\.meeting.id), expected.map(\.meeting.id), query)
+                XCTAssertEqual(actual.map(\.score), expected.map(\.score), query)
+                XCTAssertEqual(actual.map(\.snippet), expected.map(\.snippet), query)
+                XCTAssertEqual(actual.map(\.context), expected.map(\.context), query)
+                XCTAssertEqual(actual.map(\.matchCount), expected.map(\.matchCount), query)
+            }
+            print("HP1 snapshot meetings=\(count) elapsed_ms=\(elapsed) max_main_batch_ms=\(store.maximumSnapshotBatchMS)")
+        }
+    }
+
     /// Fixed workload shared by the 3.12 before/after runs. Timing is evidence,
     /// not a flaky wall-clock assertion; result parity remains the hard gate.
     @MainActor
