@@ -125,15 +125,17 @@ extension AppState {
     @discardableResult
     func finishVoiceLearning(collector: VoicePrintCollector, map: [TranscriptSource: [Int: Int]], store: VoicePrintStore) -> Task<Void, Never>? {
         let selfIDs = effectiveLiveSelfSpeakerIDs
-        let names = liveSpeakerNames
         guard voicePrintsWanted, let meeting = currentMeeting else { return nil }
+        let names = meeting.speakerNames
+        let savedSelfIDs = meeting.selfSpeakerIDs
+        let hadContext = meeting.modelContext != nil
         let meetingID = meeting.id
         let account = clientAuthManager.status.accountID
         let credentials = clientAuthManager.credentialGeneration
         let conflicts = liveSpeakerNameSuggestions
         let attendees = meeting.attendeesJSON
         let evidence = meeting.speakerNameEvidence
-        let calendar = stableCalendarSpeaker(finalSegments: liveSegments)
+        let calendar = stableCalendarSpeaker(finalSegments: liveSegments, includeEarlierEpochs: true)
         let calendarID = calendar?.0
         let calendarEmail = calendar?.1.email.lowercased()
         let epoch = deepgramService?.diagnosticConnectionGeneration
@@ -142,14 +144,20 @@ extension AppState {
         let othersOn = voicePrintOthersEnabled
         return Task { @MainActor in
             await collector.finish()
-            guard self.voicePrintsWanted, self.currentMeeting?.id == meetingID,
+            // Navigation and the next recording legitimately clear the live mirrors. The
+            // stopped meeting keeps authority; deletion or an edit revokes it.
+            guard self.voicePrintsWanted, !self.isMeetingDeleted(meetingID), !meeting.isDeleted,
+                  !hadContext || meeting.modelContext != nil,
                   self.clientAuthManager.status.accountID == account,
                   self.clientAuthManager.credentialGeneration == credentials,
-                  self.liveSpeakerNames == names, self.currentMeeting?.speakerNameEvidence == evidence,
-                  self.currentMeeting?.attendeesJSON == attendees, self.liveSpeakerNameSuggestions == conflicts,
-                  self.effectiveLiveSelfSpeakerIDs == selfIDs,
-                  self.currentMeeting?.resolvedSpeakerEmails == emails,
-                  self.deepgramService?.diagnosticConnectionGeneration == epoch else { return }
+                  meeting.speakerNames == names, meeting.speakerNameEvidence == evidence,
+                  meeting.attendeesJSON == attendees, meeting.selfSpeakerIDs == savedSelfIDs,
+                  meeting.resolvedSpeakerEmails == emails else { return }
+            if self.currentMeeting?.id == meetingID {
+                guard self.liveSpeakerNames == names, self.liveSpeakerNameSuggestions == conflicts,
+                      self.effectiveLiveSelfSpeakerIDs == selfIDs,
+                      self.deepgramService?.diagnosticConnectionGeneration == epoch else { return }
+            }
             var learnt: [String] = []
             for voice in collector.snapshot() where voice.speechSeconds >= VoicePrintMatcher.learnMinimumSeconds {
                 guard let appID = map[voice.source]?[voice.slot] else { continue }

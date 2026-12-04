@@ -911,6 +911,25 @@ final class AppStateComputationTests: XCTestCase {
         XCTAssertTrue(supported("My name is Sarah Chen.", proposed: "Sarah Jones", calendar: ["Sarah Jones"]).isEmpty)
     }
 
+    func testSpeakerNamesRequireAddressedQuestionAndKeepCommaIntroduction() {
+        func supported(_ line: String, reply: String = "No worries, we can start.", name: String = "Sarah Chen") -> [String: String] {
+            AppState.transcriptSupportedSpeakerNames(["1": name], finalSegments: [
+                .init(id: UUID(), text: line, speaker: 0, timestamp: 0, isFinal: true),
+                .init(id: UUID(), text: reply, speaker: 1, timestamp: 1, isFinal: true)
+            ], calendarAttendeeNames: [name])
+        }
+        for line in ["Sarah can't join today.", "Sarah did the analysis last week.", "Sarah can not join today?"] {
+            XCTAssertTrue(supported(line).isEmpty, line)
+        }
+        XCTAssertTrue(supported("Will do, thanks.", reply: "I will check.", name: "Will").isEmpty)
+        XCTAssertEqual(supported("Sarah, can you take us through it?", reply: "Yes, here is the plan."), ["1": "Sarah Chen"])
+        for line in ["Hi, I'm Sarah, I lead product at Acme.", "I'm Sarah, the PM on this."] {
+            XCTAssertEqual(AppState.transcriptSupportedSpeakerNames(["0": "Sarah Chen"], finalSegments: [
+                .init(id: UUID(), text: line, speaker: 0, timestamp: 0, isFinal: true)
+            ], calendarAttendeeNames: ["Sarah Chen"]), ["0": "Sarah Chen"])
+        }
+    }
+
     @MainActor
     func testCalendarIdentityCountsEmailOnlyGuestsAndIgnoresTransientSplits() throws {
         let state = AppState()
@@ -924,6 +943,14 @@ final class AppStateComputationTests: XCTestCase {
         meeting.attendees = [attendee, emailOnly]
         XCTAssertFalse(state.applyOneToOneCalendarSpeakerName(finalSegments: originals))
         meeting.attendees = [attendee, declined]
+        state.liveSpeakerNames = ["0": "Sarah Chen"]
+        meeting.speakerNames = state.liveSpeakerNames
+        meeting.speakerNameEvidence = ["0": "introduction"]
+        _ = state.applyOneToOneCalendarSpeakerName(finalSegments: originals)
+        XCTAssertEqual(meeting.speakerNameEvidence["0"], "calendar")
+        state.liveSpeakerNames = [:]
+        meeting.speakerNames = [:]
+        meeting.speakerNameEvidence = [:]
         XCTAssertTrue(state.applyOneToOneCalendarSpeakerName(finalSegments: originals))
         XCTAssertEqual(state.liveSpeakerNames["0"], "Sarah Chen")
         XCTAssertEqual(meeting.speakerNameEvidence["0"], "calendar")

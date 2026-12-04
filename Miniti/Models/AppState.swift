@@ -5960,12 +5960,15 @@ final class AppState: ObservableObject {
     /// speech, name that speaker after the attendee without an API request.
     /// Returns true when a name was applied.
     /// Current-epoch provider finals, with transient fragment IDs below threshold ignored.
-    func stableCalendarSpeaker(finalSegments: [LiveSegment]) -> (Int, MeetingAttendee)? {
+    func stableCalendarSpeaker(finalSegments: [LiveSegment], includeEarlierEpochs: Bool = false) -> (Int, MeetingAttendee)? {
         let attendees = Self.calendarSpeakerAttendees(currentMeeting?.attendees ?? [])
         guard attendees.count == 1, let attendee = attendees.first else { return nil }
+        // On-device identities survive socket/language changes. Earlier competing
+        // identities remain evidence against enrolling a calendar guest.
+        let wholeSession = includeEarlierEpochs || !(deepgramService?.onDeviceSpeakerMap[.system] ?? [:]).isEmpty
         var results: [Int: Set<UUID>] = [:]
         for segment in finalSegments.reversed() {
-            if segment.timestamp < deepgramTimelineOffset { break }
+            if !wholeSession && segment.timestamp < deepgramTimelineOffset { break }
             guard segment.isFinal, segment.source == .system,
                   !effectiveLiveSelfSpeakerIDs.contains(segment.speaker),
                   !DeepgramService.isMicAppSpeakerID(segment.speaker),
@@ -5983,8 +5986,9 @@ final class AppState: ObservableObject {
         guard let (speakerID, attendee) = stableCalendarSpeaker(finalSegments: finalSegments) else { return false }
         let key = String(speakerID)
         let name = SpeakerAttendeeMatcher.displayName(for: attendee)
-        guard !liveSpeakerOverrides.contains(key), !livePrintMatchedIDs.contains(key),
-              currentMeeting?.speakerNameEvidence[key] != SpeakerNameEvidence.introduction.rawValue else { return false }
+        guard !liveSpeakerOverrides.contains(key), !livePrintMatchedIDs.contains(key) else { return false }
+        if currentMeeting?.speakerNameEvidence[key] == SpeakerNameEvidence.introduction.rawValue,
+           liveSpeakerNames[key] != name { return false }
         // A changed calendar cannot silently replace an established identity.
         if let old = liveSpeakerNames[key], old != name,
            currentMeeting?.speakerNameEvidence[key] == SpeakerNameEvidence.calendar.rawValue { return false }
@@ -7243,11 +7247,17 @@ final class AppState: ObservableObject {
                         let suffix = Array(words.dropFirst(start + prefix.count))
                         guard suffix.first == first, suffix.dropFirst().first != "s" else { continue }
                         firstIntroduction = true
-                        if let uniqueCalendar {
-                            let calendarTokens = speakerNameTokens(uniqueCalendar)
-                            if calendarTokens.count > 1, suffix.count > 1,
-                               Array(suffix.prefix(calendarTokens.count)) != calendarTokens,
-                               !["from", "and", "at", "with", "here", "speaking", "calling", "nice", "good", "thanks", "thank"].contains(suffix[1]) {
+                        if let uniqueCalendar,
+                           let intro = segment.text.range(of: #"^\s*(?:(?:hi(?: everyone)?|hello(?: everyone)?|hey)[,\s]+)?(?:i['’]m|i am|my name is)\s+"#, options: [.regularExpression, .caseInsensitive]) {
+                            // Punctuation ends the introduced name: "Sarah, I lead..." is
+                            // not an assertion that the surname is "I" or "the".
+                            let clause = segment.text[intro.upperBound...].prefix { !",.!?;:".contains($0) }
+                            let rawWords = clause.split(whereSeparator: { $0.isWhitespace })
+                            let nameTail = rawWords.dropFirst().prefix { word in
+                                word != "I" && word.first?.isUppercase == true
+                            }
+                            let introduced = speakerNameTokens(([rawWords.first.map(String.init) ?? ""] + nameTail.map(String.init)).joined(separator: " "))
+                            if introduced.count > 1 && introduced != speakerNameTokens(uniqueCalendar) {
                                 contradictsCalendarSurname = true
                             }
                         }
@@ -7260,7 +7270,11 @@ final class AppState: ObservableObject {
             for index in finals.indices where finals[index].speaker != speaker {
                 let words = normalizedWordTokens(finals[index].text)
                 if words.starts(with: ["thanks", first]), index > 0, finals[index - 1].speaker == speaker { addressed = true }
-                if words.first == first, words.count > 1,
+                let raw = finals[index].text.trimmingCharacters(in: .whitespacesAndNewlines)
+                let vocative = raw.range(of: "^" + NSRegularExpression.escapedPattern(for: first) + #"\s*,"#, options: [.regularExpression, .caseInsensitive]) != nil
+                let question = raw.hasSuffix("?") && words.dropFirst(2).first == "you"
+                if words.first == first, words.count > 2, (vocative || question),
+                   !["t", "not"].contains(words[2]),
                    ["can", "could", "would", "what", "how", "do", "did", "will"].contains(words[1]),
                    index + 1 < finals.count, finals[index + 1].speaker == speaker,
                    let reply = normalizedWordTokens(finals[index + 1].text).first,

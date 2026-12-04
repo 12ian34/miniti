@@ -24,7 +24,7 @@ final class VoicePrintTests: XCTestCase {
     }
 
     func testHeldVoiceLearningRejectsChangedIdentityAndUnconfirmedNames() async throws {
-        for scenario in ["confirmed", "calendar", "calendar fragment", "calendar conflict", "calendar second identity", "new meeting", "account change", "rename", "disconnect", "opt out", "uncertain", "ai only"] {
+        for scenario in ["confirmed", "calendar", "calendar fragment", "calendar conflict", "calendar second identity", "calendar earlier identity", "home", "home self", "new meeting", "saved rename", "deleted", "account change", "rename", "disconnect", "opt out", "uncertain", "ai only"] {
             let state = AppState()
             let oldSelf = state.voicePrintSelfEnabled, oldOthers = state.voicePrintOthersEnabled
             let oldSeparation = state.onDeviceSpeakerSeparationEnabled
@@ -40,21 +40,41 @@ final class VoicePrintTests: XCTestCase {
             if scenario.hasPrefix("calendar") {
                 meeting.speakerNameEvidence = ["0": "calendar"]
                 state.liveSegments = (0..<5).map { .init(id: UUID(), text: "final utterance", speaker: 0, timestamp: Double($0), isFinal: true, source: .system) }
-                if scenario == "calendar fragment" || scenario == "calendar second identity" {
+                if scenario == "calendar fragment" || scenario == "calendar second identity" || scenario == "calendar earlier identity" {
                     for index in 0..<(scenario == "calendar fragment" ? 1 : 5) {
                         state.liveSegments.append(.init(id: UUID(), text: "other utterance", speaker: 1, timestamp: Double(index + 5), isFinal: true, source: .system))
                     }
                 }
+                if scenario == "calendar earlier identity" {
+                    // Positions relative to the current socket's zero anchor: the two
+                    // sustained earlier identities precede it, only ID 1 speaks after it.
+                    state.liveSegments = state.liveSegments.map { segment in
+                        .init(id: segment.id, text: segment.text, speaker: segment.speaker, timestamp: segment.timestamp - 10, isFinal: true, source: .system)
+                    }
+                    state.liveSegments += (10..<15).map { .init(id: UUID(), text: "later utterance", speaker: 1, timestamp: Double($0), isFinal: true, source: .system) }
+                    meeting.speakerNameEvidence = ["1": "calendar"]
+                    meeting.speakerNames = ["1": "Sarah Chen"]
+                    meeting.speakerEmails = ["1": "sarah@example.com"]
+                    state.liveSpeakerNames = meeting.speakerNames
+                }
                 if scenario == "calendar conflict" { state.liveSpeakerNameSuggestions = ["0": "Different person"] }
+            }
+            if scenario == "home self" {
+                state.voicePrintSelfEnabled = true
+                state.liveSelfSpeakerIDs = [0]
+                meeting.selfSpeakerIDs = [0]
             }
             let gate = VoiceLearningTestGate()
             let collector = VoicePrintCollector { _ in await gate.vector() }
             collector.noteAudio(source: .system, samples: [Float](repeating: 0.2, count: 16000 * 24))
             collector.noteFrames(source: .system, startFrame: 0, dominant: [UInt8](repeating: 0, count: 2400), exclusive: [Bool](repeating: true, count: 2400))
             let store = VoicePrintStore(root: root.appendingPathComponent(scenario))
-            let task = try XCTUnwrap(state.finishVoiceLearning(collector: collector, map: [.system: [0: 0]], store: store))
+            let task = try XCTUnwrap(state.finishVoiceLearning(collector: collector, map: [.system: [0: scenario == "calendar earlier identity" ? 1 : 0]], store: store))
             switch scenario {
-            case "new meeting": state.currentMeeting = Meeting(title: "replacement")
+            case "home", "home self": state.goHome()
+            case "new meeting": state.goHome(); state.currentMeeting = Meeting(title: "replacement")
+            case "saved rename": state.goHome(); meeting.setSpeakerName(id: "0", name: "Someone else")
+            case "deleted": state.noteMeetingDeleted(meeting, createTombstone: false)
             case "account change": state.clientAuthManager = TestSupport.enrolledAuthManager(session: TestSupport.stubbedSession())
             case "rename": state.setLiveSpeakerName(id: 0, name: "Someone else")
             case "disconnect": state.deepgramService?.disconnect()
@@ -64,7 +84,8 @@ final class VoicePrintTests: XCTestCase {
             }
             await gate.release()
             await task.value
-            XCTAssertEqual(store.others.count, ["confirmed", "calendar", "calendar fragment"].contains(scenario) ? 1 : 0, scenario)
+            if scenario == "home self" { XCTAssertNotNil(store.selfPrint) }
+            XCTAssertEqual(store.others.count, ["confirmed", "calendar", "calendar fragment", "home", "new meeting"].contains(scenario) ? 1 : 0, scenario)
         }
     }
 
