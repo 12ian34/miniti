@@ -53,6 +53,7 @@ final class MeetingSyncDocumentTests: XCTestCase {
             TranscriptSegment(text: String(repeating: "word ", count: 280), speaker: 0, timestamp: Double(index * 5), isFinal: true, languageCodeRaw: "fr", languageEvidenceRaw: "fixed")
         }
         func bytes(_ doc: [String: Any]) throws -> Int { try JSONSerialization.data(withJSONObject: doc).count }
+        meeting.transcriptionModeRaw = "fixed" // Home selection is still legacy-equivalent.
         let compact = MeetingSyncDocument.encode(meeting, segments: segments)
         XCTAssertLessThan(try bytes(compact), 2_000_000)
         XCTAssertNil((compact["segments"] as? [[String: Any]])?.first?["language_evidence"])

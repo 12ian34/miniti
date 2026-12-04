@@ -788,6 +788,7 @@ final class Meeting {
             from: segments,
             duration: duration,
             language: language,
+            transcriptionMode: transcriptionModeRaw,
             names: speakerNames,
             selfIDs: speakerLabelSelfIDs
         )

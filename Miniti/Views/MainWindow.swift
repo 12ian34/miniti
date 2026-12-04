@@ -2762,7 +2762,7 @@ struct SavedTrainingSection: View {
             )
         }
         let duration = meeting.endTime?.timeIntervalSince(meeting.startTime) ?? 0
-        return TrainingMetrics.compute(from: segments, duration: duration, language: meeting.language, names: meeting.speakerNames, selfIDs: meeting.speakerLabelSelfIDs)
+        return TrainingMetrics.compute(from: segments, duration: duration, language: meeting.language, transcriptionMode: meeting.transcriptionModeRaw, names: meeting.speakerNames, selfIDs: meeting.speakerLabelSelfIDs)
     }
 
     private var speakerPresentations: [TrainingMetrics.SpeakerPresentation] {

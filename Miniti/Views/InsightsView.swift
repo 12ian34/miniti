@@ -514,7 +514,8 @@ private struct LiveTrainingContent_iOSPlain: View {
             questionsAsked: totalExternalQuestions,
             avgWordsPerTurn: totalExternalSegments > 0 ? Double(totalExternalWords) / Double(totalExternalSegments) : 0,
             excludedLanguageSegments: externalSpeakers.reduce(0) { $0 + $1.excludedLanguageSegments },
-            legacyLanguageSegments: externalSpeakers.reduce(0) { $0 + $1.legacyLanguageSegments }
+            legacyLanguageSegments: externalSpeakers.reduce(0) { $0 + $1.legacyLanguageSegments },
+            limitedLegacyLanguageCoverage: externalSpeakers.contains { $0.limitedLegacyLanguageCoverage }
         )
         
         return localSpeakers + [others]
@@ -1592,7 +1593,8 @@ struct TrainingContent: View {
             questionsAsked: totalExternalQuestions,
             avgWordsPerTurn: totalExternalSegments > 0 ? Double(totalExternalWords) / Double(totalExternalSegments) : 0,
             excludedLanguageSegments: externalSpeakers.reduce(0) { $0 + $1.excludedLanguageSegments },
-            legacyLanguageSegments: externalSpeakers.reduce(0) { $0 + $1.legacyLanguageSegments }
+            legacyLanguageSegments: externalSpeakers.reduce(0) { $0 + $1.legacyLanguageSegments },
+            limitedLegacyLanguageCoverage: externalSpeakers.contains { $0.limitedLegacyLanguageCoverage }
         )
         
         return localSpeakers + [others]
@@ -1852,7 +1854,7 @@ struct SavedTrainingContent: View {
             )
         }
         let duration = meeting.endTime?.timeIntervalSince(meeting.startTime) ?? 0
-        return TrainingMetrics.compute(from: segments, duration: duration, language: meeting.language, names: meeting.speakerNames, selfIDs: meeting.speakerLabelSelfIDs)
+        return TrainingMetrics.compute(from: segments, duration: duration, language: meeting.language, transcriptionMode: meeting.transcriptionModeRaw, names: meeting.speakerNames, selfIDs: meeting.speakerLabelSelfIDs)
     }
 
     var body: some View {
@@ -2232,6 +2234,7 @@ private struct CoachingMeetingInput: Sendable {
     let startTime: Date
     let title: String
     let segments: [TrainingMetrics.Segment]
+    var transcriptionMode: String? = nil
     let duration: TimeInterval
     let language: String
     let speakerNames: [String: String]
@@ -2280,18 +2283,20 @@ final class CoachingOverviewStore: ObservableObject {
     private var refreshTask: Task<Void, Never>?
     private var refreshGeneration = 0
 
-    static func signature(for meeting: Meeting) -> String? {
-        guard let endTime = meeting.endTime,
-              let duration = meeting.duration,
-              duration > 5 else { return nil }
-
-        let fillers = TranscriptionLanguage.allCases.map { language in
+    private static func fillerSignature() -> String {
+        TranscriptionLanguage.allCases.map { language in
             language.rawValue + ":" + TrainingFillerPreferences.currentFillers(for: language.rawValue).joined(separator: "\u{1F}")
         }.joined(separator: "\u{1D}")
+    }
+
+    static func signature(for meeting: Meeting, fillers: String? = nil) -> String? {
+        guard let endTime = meeting.endTime,
+              let duration = meeting.duration, duration > 5 else { return nil }
+        let fillers = fillers ?? fillerSignature()
         // Bump the version when TrainingMetrics, CoachingExampleExtractor or row fields
         // change meaning. The on-disk cache is also discarded on every app build.
         return [
-            "coaching-v4",
+            "coaching-v5",
             meeting.id.uuidString,
             String(meeting.startTime.timeIntervalSinceReferenceDate),
             String(endTime.timeIntervalSinceReferenceDate),
@@ -2300,7 +2305,7 @@ final class CoachingOverviewStore: ObservableObject {
             meeting.displayTitle,
             meeting.language,
             meeting.transcriptionModeRaw ?? "",
-            meeting.segments.map { "\($0.languageCodeRaw ?? ""):\($0.languageEvidenceRaw ?? "")" }.joined(separator: ","),
+            String(meeting.updatedAt?.timeIntervalSinceReferenceDate ?? 0),
             meeting.speakerNamesJSON ?? "",
             meeting.selfSpeakerIDsJSON ?? "",
             meeting.inferredEnvironmentRaw ?? "",
@@ -2354,11 +2359,12 @@ final class CoachingOverviewStore: ObservableObject {
 
     private func performRefresh(meetings: [Meeting], generation: Int) async {
         var pending: [(meeting: Meeting, signature: String)] = []
+        let fillers = Self.fillerSignature()
         for (offset, meeting) in meetings.enumerated() {
             // Signatures read each meeting's segment count from SwiftData: stay responsive.
             if offset % 25 == 24 { await Task.yield() }
             guard generation == refreshGeneration, !Task.isCancelled else { return }
-            guard let signature = Self.signature(for: meeting),
+            guard let signature = Self.signature(for: meeting, fillers: fillers),
                   completedSignatures[meeting.id] != signature else { continue }
             pending.append((meeting, signature))
         }
@@ -2461,6 +2467,7 @@ final class CoachingOverviewStore: ObservableObject {
             startTime: meeting.startTime,
             title: meeting.displayTitle,
             segments: segments,
+            transcriptionMode: meeting.transcriptionModeRaw,
             duration: duration,
             language: meeting.language,
             speakerNames: meeting.speakerNames,
@@ -2474,6 +2481,7 @@ final class CoachingOverviewStore: ObservableObject {
             from: input.segments,
             duration: input.duration,
             language: input.language,
+            transcriptionMode: input.transcriptionMode,
             names: input.speakerNames,
             selfIDs: input.selfSpeakerIDs
         )

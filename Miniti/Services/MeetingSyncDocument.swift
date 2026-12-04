@@ -69,7 +69,7 @@ enum MeetingSyncDocument {
         doc["transcription_mode"] = meeting.transcriptionModeRaw
         // A never-switched fixed meeting can use the identical legacy calculation,
         // avoiding repeated metadata pushing a long document over the 2 MB cap.
-        let compactLanguage = meeting.transcriptionModeRaw == nil && segments.allSatisfy {
+        let compactLanguage = meeting.transcriptionModeRaw != "automatic" && segments.allSatisfy {
             $0.languageEvidenceRaw == "fixed" && $0.languageCodeRaw == meeting.language
         }
         doc["pinned"] = meeting.isPinned

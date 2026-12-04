@@ -28,6 +28,11 @@ final class TrainingMetricsTests: XCTestCase {
         let legacy = TrainingMetrics.compute(from: [.init(text: "um legacy", speaker: 0, isFinal: true, timestamp: 10)], duration: 60)
         XCTAssertEqual(legacy.speakers.first?.totalFillers, 1)
         XCTAssertEqual(legacy.speakers.first?.legacyLanguageSegments, 1)
+        XCTAssertNil(legacy.speakers.first?.languageCoverageNote)
+        let strippedAutomatic = TrainingMetrics.compute(from: [.init(text: "um legacy", speaker: 0, isFinal: true, timestamp: 10)], duration: 60, transcriptionMode: "automatic")
+        XCTAssertNotNil(strippedAutomatic.speakers.first?.languageCoverageNote)
+        let compactedFixed = TrainingMetrics.compute(from: [.init(text: "um legacy", speaker: 0, isFinal: true, timestamp: 10)], duration: 60, transcriptionMode: "fixed")
+        XCTAssertNil(compactedFixed.speakers.first?.languageCoverageNote)
     }
 
     func testLanguageEvidenceIsTolerantAndRequiresAgreement() {

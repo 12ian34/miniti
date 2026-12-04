@@ -245,12 +245,13 @@ struct TrainingMetrics: Sendable {
         let avgWordsPerTurn: Double
         var excludedLanguageSegments: Int = 0
         var legacyLanguageSegments: Int = 0
+        var limitedLegacyLanguageCoverage: Bool = false
         var hasFillerCoverage: Bool { segmentCount > excludedLanguageSegments }
         var hasCompleteFillerCoverage: Bool { excludedLanguageSegments == 0 }
         var languageCoverageNote: String? {
             if !hasFillerCoverage { return "Filler counts unavailable: language could not be determined." }
             if excludedLanguageSegments > 0 { return "Partial filler counts: \(excludedLanguageSegments) mixed or unknown-language segments excluded." }
-            if legacyLanguageSegments > 0 { return "Language coverage uses the saved meeting language for older text." }
+            if limitedLegacyLanguageCoverage { return "Language coverage uses the saved meeting language where segment evidence is missing." }
             return nil
         }
     }
@@ -276,7 +277,7 @@ struct TrainingMetrics: Sendable {
         var languageEvidenceRaw: String? = nil
     }
     
-    static func compute(from segments: [Segment], duration: TimeInterval, language: String = "en", names: [String: String]? = nil, selfIDs: Set<Int>? = nil) -> TrainingMetrics {
+    static func compute(from segments: [Segment], duration: TimeInterval, language: String = "en", transcriptionMode: String? = nil, names: [String: String]? = nil, selfIDs: Set<Int>? = nil) -> TrainingMetrics {
         // Nil = self context unknown → legacy mic default. An empty (non-nil) set means
         // several people share the microphone and nobody is assumed to be the user —
         // then no "You" bucket exists rather than attributing a room speaker to the user.
@@ -293,6 +294,7 @@ struct TrainingMetrics: Sendable {
                 return lhs.element.timestamp < rhs.element.timestamp
             }
             .map(\.element)
+        let warnLegacy = transcriptionMode == "automatic" || finals.contains { $0.languageCodeRaw != nil || $0.languageEvidenceRaw != nil }
         let reportedDurationSeconds = max(duration, 0)
         let lastSpokenTimestamp = finals.last?.timestamp ?? 0
         let effectiveDurationSeconds = lastSpokenTimestamp > 0
@@ -394,7 +396,8 @@ struct TrainingMetrics: Sendable {
                 longestMonologueWords: longestMonologue,
                 questionsAsked: questionsAsked,
                 avgWordsPerTurn: speakerSegments.isEmpty ? 0 : Double(wordCount) / Double(speakerSegments.count),
-                excludedLanguageSegments: excludedLanguageSegments, legacyLanguageSegments: legacyLanguageSegments
+                excludedLanguageSegments: excludedLanguageSegments, legacyLanguageSegments: legacyLanguageSegments,
+                limitedLegacyLanguageCoverage: warnLegacy && legacyLanguageSegments > 0
             ))
         }
         
@@ -502,7 +505,8 @@ struct TrainingMetrics: Sendable {
             questionsAsked: stats.reduce(0) { $0 + $1.questionsAsked },
             avgWordsPerTurn: segmentCount > 0 ? Double(wordCount) / Double(segmentCount) : 0,
             excludedLanguageSegments: stats.reduce(0) { $0 + $1.excludedLanguageSegments },
-            legacyLanguageSegments: stats.reduce(0) { $0 + $1.legacyLanguageSegments }
+            legacyLanguageSegments: stats.reduce(0) { $0 + $1.legacyLanguageSegments },
+            limitedLegacyLanguageCoverage: stats.contains { $0.limitedLegacyLanguageCoverage }
         )
     }
     

@@ -1782,6 +1782,21 @@ extension MeetingJourneyTests {
         XCTAssertEqual(state.meetingLanguage, "ru")
     }
 
+    func testLanguageSelectionCannotRaceManagedStartOrResume() {
+        let state = makeState()
+        state.meetingLanguage = "en"
+        state.isStartingMeeting = true
+        state.requestTranscriptionLanguage("ru")
+        XCTAssertEqual(state.meetingLanguage, "en")
+        state.isStartingMeeting = false
+        state.isResumingRecording = true
+        state.requestTranscriptionLanguage("ru")
+        XCTAssertEqual(state.meetingLanguage, "en")
+        state.isResumingRecording = false
+        state.requestTranscriptionLanguage("ru")
+        XCTAssertEqual(state.meetingLanguage, "ru")
+    }
+
     func testAutomaticStartPersistsModeAndConcreteLanguage() async throws {
         let state = makeState()
         state.appModeRaw = AppMode.byok.rawValue

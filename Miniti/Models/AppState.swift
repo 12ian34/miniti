@@ -1675,7 +1675,7 @@ final class AppState: ObservableObject {
     private var localLanguageResumeRequired = false
 
     var canCancelLanguageChange: Bool { pendingTranscriptionLanguage != nil && !transcriptionHandoffActive }
-    var canChangeTranscriptionLanguage: Bool { !isFinalizingMeeting && deepgramReconnectTask == nil }
+    var canChangeTranscriptionLanguage: Bool { !isStartingMeeting && !isResumingRecording && !managedStartInFlight && !isFinalizingMeeting && deepgramReconnectTask == nil }
 
     func requestTranscriptionLanguage(_ language: String) {
         guard language == "multi" || TranscriptionLanguage(rawValue: language) != nil,
@@ -8860,7 +8860,7 @@ final class AppState: ObservableObject {
                 languageEvidenceRaw: $0.languageEvidenceRaw
             )
         }
-        trainingMetrics = TrainingMetrics.compute(from: segments, duration: recordingDuration, language: meetingLanguage, names: liveSpeakerNames, selfIDs: liveSpeakerLabelSelfIDs)
+        trainingMetrics = TrainingMetrics.compute(from: segments, duration: recordingDuration, language: meetingLanguage, transcriptionMode: transcriptionModeRaw, names: liveSpeakerNames, selfIDs: liveSpeakerLabelSelfIDs)
     }
 
     private func scheduleTrainingMetricsRecompute() {
@@ -8878,6 +8878,7 @@ final class AppState: ObservableObject {
         }
         let duration = recordingDuration
         let language = meetingLanguage
+        let mode = transcriptionModeRaw
         let names = liveSpeakerNames
         let selfIDs = liveSpeakerLabelSelfIDs
 
@@ -8887,6 +8888,7 @@ final class AppState: ObservableObject {
                     from: segments,
                     duration: duration,
                     language: language,
+                    transcriptionMode: mode,
                     names: names,
                     selfIDs: selfIDs
                 )

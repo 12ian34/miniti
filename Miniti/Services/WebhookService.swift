@@ -341,7 +341,7 @@ enum WebhookService {
                 languageEvidenceRaw: $0.languageEvidenceRaw)
         }
         let durationSec = meeting.endTime?.timeIntervalSince(meeting.startTime) ?? 0
-        let training = trainingData(from: TrainingMetrics.compute(from: trainingSegments, duration: durationSec, language: meeting.language, names: speakerNames, selfIDs: selfIDs))
+        let training = trainingData(from: TrainingMetrics.compute(from: trainingSegments, duration: durationSec, language: meeting.language, transcriptionMode: meeting.transcriptionModeRaw, names: speakerNames, selfIDs: selfIDs))
         let meetingAttendees = meeting.attendees
         let speakerEmails = meeting.resolvedSpeakerEmails
         let attendeeEntries = meetingAttendees.isEmpty ? nil : meetingAttendees.map { attendee in
