@@ -3,6 +3,7 @@
 ### Unreleased - v3.12.0
 
 - new: change transcription language during a meeting without starting a new recording. (macOS and iOS)
+- improvement: summaries follow your selected language when a call uses multiple languages. (macOS and iOS)
 - fix: system audio is no longer lost when microphone buffers arrive too slowly. (macOS)
 - fix: a warning appears when a slow connection loses audio or the final transcription cannot finish. (macOS and iOS)
 - fix: the home shortcut hint now shows ⌘H. (macOS)

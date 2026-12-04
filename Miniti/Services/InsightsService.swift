@@ -1395,9 +1395,14 @@ final class InsightsService: Sendable {
             : ""
         
         let langName = TranscriptionLanguage(rawValue: language)?.englishName ?? "English"
-        let languageInstruction = language != "en"
-            ? "IMPORTANT: The transcript is in \(langName). All content values in your JSON response MUST be in \(langName). JSON keys remain in English.\n\n"
-            : ""
+        let languageFields: String
+        switch mode {
+        case .questions: languageFields = "question, context"
+        case .template: languageFields = "section values"
+        case .meddpicc: languageFields = "summary, action_items, topics, discussion_flow, title, and MEDDPICC field values"
+        default: languageFields = "summary, action_items, topics, discussion_flow, title"
+        }
+        let languageInstruction = "IMPORTANT: Generated content values in your JSON response (\(languageFields)) MUST be in \(langName), regardless of the languages spoken in the transcript. JSON keys remain in English. Preserve proper names and verbatim evidence quotes in their original language.\n\n"
         
         let prompt: String
         let systemPrompt: String
@@ -1783,9 +1788,7 @@ final class InsightsService: Sendable {
         guard trimmed.count >= 40 else { return [] }
 
         let langName = TranscriptionLanguage(rawValue: language)?.englishName ?? "English"
-        let languageInstruction = language != "en"
-            ? "IMPORTANT: topic strings MUST be in \(langName). JSON keys remain in English.\n\n"
-            : ""
+        let languageInstruction = "IMPORTANT: Each generated topic string MUST be in \(langName), regardless of the languages spoken in the transcript. JSON keys remain in English. Preserve proper names, verbatim evidence quotes and documentation snippets in their original language.\n\n"
         let recent = String(trimmed.suffix(9_000))
 
         let systemPrompt =
@@ -1835,9 +1838,7 @@ final class InsightsService: Sendable {
         guard !chunks.isEmpty else { return nil }
 
         let langName = TranscriptionLanguage(rawValue: language)?.englishName ?? "English"
-        let languageInstruction = language != "en"
-            ? "IMPORTANT: The transcript is in \(langName). topic/answer/snippet strings MUST be in \(langName). JSON keys remain in English.\n\n"
-            : ""
+        let languageInstruction = "IMPORTANT: Generated topic and answer strings MUST be in \(langName), regardless of the languages spoken in the transcript. JSON keys remain in English. Preserve proper names, verbatim evidence quotes and documentation snippets in their original language.\n\n"
 
         let chunkBlock = chunks.enumerated().map { index, chunk in
             let urlLine = chunk.url.map { "\nURL: \($0)" } ?? ""
@@ -1956,9 +1957,7 @@ final class InsightsService: Sendable {
         )
 
         let langName = TranscriptionLanguage(rawValue: language)?.englishName ?? "English"
-        let languageInstruction = language != "en"
-            ? "IMPORTANT: The transcript is in \(langName). All content values in your JSON response MUST be in \(langName). JSON keys remain in English.\n\n"
-            : ""
+        let languageInstruction = "IMPORTANT: Generated prose MUST be in \(langName), regardless of the languages spoken in the transcript. JSON keys remain in English. Preserve proper names, verbatim evidence quotes and documentation snippets in their original language.\n\n"
 
         let fullContextBlock: String = {
             guard let full = fullTranscript?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -2058,9 +2057,7 @@ final class InsightsService: Sendable {
         }
 
         let languageName = TranscriptionLanguage(rawValue: language)?.englishName ?? "English"
-        let outputLanguage = language == "en"
-            ? "Answer in English."
-            : "Answer in \(languageName), matching the meeting language."
+        let outputLanguage = "Answer in \(languageName), regardless of the languages spoken in the transcript. Preserve proper names and verbatim evidence quotes in their original language."
         let scopeInstruction: String
         switch scope {
         case .web:
@@ -2217,9 +2214,7 @@ final class InsightsService: Sendable {
         )
         
         let langName = TranscriptionLanguage(rawValue: language)?.englishName ?? "English"
-        let languageInstruction = language != "en"
-            ? "IMPORTANT: The transcript is in \(langName). All content values in your JSON response MUST be in \(langName). JSON keys remain in English.\n\n"
-            : ""
+        let languageInstruction = "IMPORTANT: Generated prose MUST be in \(langName), regardless of the languages spoken in the transcript. JSON keys remain in English. Preserve proper names, verbatim evidence quotes and documentation snippets in their original language.\n\n"
         
         let prompt = """
         \(languageInstruction)Analyze this meeting transcript and provide structured insights.
@@ -2323,10 +2318,7 @@ final class InsightsService: Sendable {
             "BYOK speaker-names request: model=\(model.rawValue), transcriptChars=\(transcript.count), candidates=\(candidates.count), language=\(language)"
         )
 
-        let langName = TranscriptionLanguage(rawValue: language)?.englishName ?? "English"
-        let languageInstruction = language != "en"
-            ? "The transcript is in \(langName). Names may be in \(langName) or English.\n\n"
-            : ""
+        let languageInstruction = "Preserve names exactly as spoken, in their original language. The transcript may contain multiple languages.\n\n"
 
         let candidateBlock: String = {
             let cleaned = candidates

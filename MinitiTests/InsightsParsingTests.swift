@@ -7,6 +7,33 @@ import XCTest
 
 final class InsightsParsingTests: XCTestCase {
 
+    @MainActor
+    func testRussianAndMixedInputKeepExplicitEnglishOutputAcrossBYOKBuilders() async throws {
+        for transcript in ["[S1] Саша: обсудим сроки проекта и следующие шаги.", "[S1] Саша: обсудим сроки проекта. [S2] The deadline is Friday."] {
+            let context = StubURLProtocol.Context()
+            context.script = { request in
+                let body = try XCTUnwrap(JSONSerialization.jsonObject(with: TestSupport.bodyData(of: request)) as? [String: Any])
+                let messages = try XCTUnwrap(body["messages"] as? [[String: String]])
+                let prompt = try XCTUnwrap(messages.last?["content"])
+                XCTAssertTrue(prompt.contains("MUST be in English"))
+                XCTAssertTrue(prompt.contains(transcript))
+                XCTAssertTrue(prompt.contains("verbatim evidence quotes"))
+                XCTAssertFalse(prompt.contains("The transcript is in"))
+                let content = #"{"summary":"Project timing","action_items":[],"decisions":[],"topics":[],"discussion_flow":[],"current_topic":"Project timing","questions_for_you":[],"recent_discussion":[],"key_decisions":[]}"#
+                let data = try JSONSerialization.data(withJSONObject: ["choices": [["message": ["content": content]]]])
+                return (200, data, ["Content-Type": "application/json"])
+            }
+            let session = TestSupport.stubbedSession(context: context)
+            defer { session.invalidateAndCancel() }
+            let service = InsightsService(session: session)
+            _ = try await service.generateLiveInsights(transcript: transcript, existingSummary: nil, existingTitle: nil, apiKey: "synthetic", language: "en")
+            _ = try await service.generateInsights(transcript: transcript, apiKey: "synthetic", language: "en")
+            _ = try await service.generateCatchUp(recentTranscript: transcript, fullTranscript: nil, apiKey: "synthetic", language: "en")
+            _ = try await service.extractDocsTopics(transcript: transcript, apiKey: "synthetic", language: "en")
+            XCTAssertEqual(context.requests.count, 4)
+        }
+    }
+
     // MARK: - LiveInsightsResponse decoding
 
     func testLiveInsightsResponseFull() throws {
@@ -706,7 +733,7 @@ extension InsightsParsingTests {
             struct Question: Decodable { let transcript: String; let existing_summary: String?; let system: String; let user: String }
             let questions: [Question]
         }
-        let fixture = try JSONDecoder().decode(Fixture.self, from: Data(ContractFixtures.review370.utf8))
+        let fixture = try JSONDecoder().decode(Fixture.self, from: Data(ContractFixtures.languageOutput.utf8))
         for row in fixture.questions {
             let context = StubURLProtocol.Context()
             context.script = { request in
