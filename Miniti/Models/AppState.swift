@@ -8912,6 +8912,22 @@ final class AppState: ObservableObject {
         }
     }
 
+    /// Bounded finalized-text durability. The existing per-meeting queue coalesces
+    /// revisions and retries failures; unchanged ticks do no disk work.
+    static let transcriptCheckpointInterval: TimeInterval = 5
+
+    func startTranscriptCheckpoints() {
+        periodicSaveTimer?.invalidate()
+        let timer = Timer(timeInterval: Self.transcriptCheckpointInterval, repeats: true) { [weak self] _ in
+            Task { @MainActor in
+                guard let self, self.isRecording else { return }
+                self.saveCurrentMeetingIfNeeded(onlyIfChanged: true)
+            }
+        }
+        periodicSaveTimer = timer
+        RunLoop.main.add(timer, forMode: .common)
+    }
+
     /// Save current meeting to SwiftData if it has transcript content.
     /// Called periodically during recording, on background transition, and on goHome/stopRecording.
     /// Does NOT set endTime — callers (stopRecording, goHome) set it explicitly so that
@@ -9223,7 +9239,7 @@ final class AppState: ObservableObject {
         } catch {
             clearPeriodicSaveFingerprintIfCurrent(payload.periodicFingerprint)
             DebugLogger.shared.log(.app, "Save FAILED: \(error.localizedDescription)")
-            // One banner per outage, not one per 60 s checkpoint; the queue keeps retrying.
+            // One banner per outage, not one per checkpoint; the queue keeps retrying.
             if persistenceIssue?.operation != .liveTranscript {
                 reportPersistenceFailure(.liveTranscript, kind: .save, error: error, retry: nil)
             }
@@ -9585,14 +9601,8 @@ final class AppState: ObservableObject {
             }
         }
         
-        // Periodic dirty-save every 60s. Explicit background/stop/home saves remain immediate.
-        periodicSaveTimer?.invalidate()
-        periodicSaveTimer = Timer.scheduledTimer(withTimeInterval: 60, repeats: true) { [weak self] _ in
-            Task { @MainActor in
-                self?.saveCurrentMeetingIfNeeded(onlyIfChanged: true)
-            }
-        }
-        
+        startTranscriptCheckpoints()
+
         // Insights cadence: 30s per mode (steady-state only, after warmup)
         startInsightsCadenceTask()
         

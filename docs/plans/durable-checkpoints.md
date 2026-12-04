@@ -1,8 +1,8 @@
 # Reduce finalized transcript loss after an abrupt exit
 
-Current release checkpoint, 2026-12-04: assigned to [3.12.0](../releases/3.12.0.md), after its first language/shortcut work. Planning only; this package is not implemented. Original package/stage IDs and acceptance remain below. The [current 3.12 contract](../releases/3.12.0.md#current-account-and-registry-contract) owns compatibility and activation; older release-stage labels below are historical inputs.
+Current release checkpoint, 2026-12-04: assigned to [3.12.0](../releases/3.12.0.md), after its first language/shortcut work. Implemented locally; focused disk/timer tests pass on Mac and iOS. Final lifecycle/hardware acceptance remains in the release checklist. Original package/stage IDs and acceptance remain below. The [current 3.12 contract](../releases/3.12.0.md#current-account-and-registry-contract) owns compatibility and activation; older release-stage labels below are historical inputs.
 
-Status: selected for 3.12.0, not implemented. Reconciled 2026-10-27. Priority is in [the roadmap](../roadmap.md). This is a bounded deliverable, not an ongoing maintenance programme. Scope is selected; runtime evidence remains pending.
+Status: local 3.12.0 implementation; not released. Reconciled 2026-10-27. Priority is in [the roadmap](../roadmap.md). This is a bounded deliverable, not an ongoing maintenance programme. Scope is selected; runtime evidence remains pending.
 
 Not in 3.10.0 (Ian, 2026-11-15, decision S-1); confirmed for 3.11.0 by Ian on 2026-11-16, then moved to 3.12.0 by Ian later the same day when 3.11.0 was cut down to subscriptions, usage and lifecycle; not started. B4 moved with it, so the shared store fixture and schema step (E-5) still apply, in 3.12.0. Originally proposed for 3.10.0 as CK1 on 2026-11-11. It runs on the store B4 migrates, so it shares B4's released-store fixture and joins B4's schema step only if it ever needs a persistence change (E-5). Slices and acceptance: [3.10.0 checklist](../releases/3.10.0.md#ck1-durable-finalized-transcript-checkpoints-proposed).
 
@@ -33,3 +33,8 @@ Document the measured maximum finalized-content loss, write frequency, main-thre
 ## Release contract
 
 Record before/after evidence and run the affected backend checks and both Apple bundles for shared client changes. Update current reference docs and the per-platform release record. Preserve existing data and compatible old clients. Shared backend changes require Linux tracking. No deployment is authorized by this document. Close the whole stated scope when shipped; unrelated discoveries become separate roadmap items.
+
+
+## Local implementation, 2026-12-04
+
+The timer now checkpoints dirty finalized content every five seconds in common run-loop modes, using the existing per-meeting queue, fingerprint coalescing and retry/durability fences. Explicit lifecycle saves remain immediate. The [release checkpoint](../releases/3.12.0.md#ck1-durable-checkpoints-and-released-store-fixture) records measured cost, real SQLite reopen coverage and remaining OS/lifecycle gates. No schema change is needed for the timer. The shared fixture copies the released 3.11 stored declarations/initializers, preserving legacy content before adding LG2/SN1 evidence; B4 will extend the same fixture.

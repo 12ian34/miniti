@@ -56,6 +56,145 @@ final class PersistentStoreTests: XCTestCase {
         XCTAssertEqual(count, 1)
     }
 
+    @MainActor
+    func testRecordingCheckpointTimerPersistsFinalsAndSkipsUnchangedTicks() async throws {
+        let container = try ModelContainer(for: Meeting.self, TranscriptSegment.self,
+            configurations: ModelConfiguration(url: storeURL))
+        container.mainContext.autosaveEnabled = false
+        let state = AppState(); state.modelContext = container.mainContext
+        state.currentMeeting = Meeting(title: "timer checkpoint")
+        state.liveSegments = [.init(id: UUID(), text: "finalized before abrupt exit", speaker: 0, timestamp: 1, isFinal: true),
+            .init(id: UUID(), text: "interim is best effort", speaker: 0, timestamp: 2, isFinal: false)]
+        var writes = 0
+        state.persistenceSaveHandler = { try $0.save(); writes += 1 }
+        state.isRecording = true
+        state.startTranscriptCheckpoints()
+        defer { state.isRecording = false }
+        let start = Date()
+        try await TestSupport.waitUntil(timeout: 8) { writes == 1 }
+        XCTAssertLessThan(Date().timeIntervalSince(start), 8)
+        let reopened = try ModelContainer(for: Meeting.self, TranscriptSegment.self,
+            configurations: ModelConfiguration(url: storeURL))
+        XCTAssertEqual(try reopened.mainContext.fetch(FetchDescriptor<Meeting>()).first?.segments.map(\.text), ["finalized before abrupt exit"])
+        // Same production tick action, repeated without waiting another five seconds.
+        for _ in 0..<10 { state.saveCurrentMeetingIfNeeded(onlyIfChanged: true) }
+        await Task.yield()
+        XCTAssertEqual(writes, 1, "unchanged transcript must not add disk commits")
+    }
+
+    @MainActor
+    func testCheckpointDiskCostBenchmark() async throws {
+        let container = try ModelContainer(for: Meeting.self, TranscriptSegment.self,
+            configurations: ModelConfiguration(url: storeURL))
+        container.mainContext.autosaveEnabled = false
+        let state = AppState(); state.modelContext = container.mainContext
+        for count in [100, 1_000, 3_600] {
+            state.currentMeeting = Meeting(title: "checkpoint \(count)")
+            state.liveSegments = (0..<count).map { .init(id: UUID(), text: "A finalized sentence for checkpoint measurement \($0).", speaker: $0 % 2, timestamp: Double($0), isFinal: true) }
+            var commits: [Double] = []
+            state.persistenceSaveHandler = { context in
+                let start = Date(); try context.save(); commits.append(Date().timeIntervalSince(start) * 1_000)
+            }
+            var totals: [Double] = []
+            for step in 0..<4 {
+                if step > 0 { state.liveSegments.append(.init(id: UUID(), text: "New checkpoint sentence \(step)", speaker: 0, timestamp: Double(count + step), isFinal: true)) }
+                let start = Date()
+                let saved = await state.saveCurrentMeetingAndWait()
+                XCTAssertTrue(saved)
+                totals.append(Date().timeIntervalSince(start) * 1_000)
+            }
+            print("CK1 segments=\(count) total_ms=\(totals) commit_ms=\(commits)")
+        }
+        let reopened = try ModelContainer(for: Meeting.self, TranscriptSegment.self,
+            configurations: ModelConfiguration(url: storeURL))
+        XCTAssertEqual(try reopened.mainContext.fetchCount(FetchDescriptor<Meeting>()), 3)
+    }
+
+    @MainActor
+    func testCheckpointFailureHandoffAndDeletionReopenActualDisk() async throws {
+        let container = try ModelContainer(for: Meeting.self, TranscriptSegment.self,
+            configurations: ModelConfiguration(url: storeURL))
+        container.mainContext.autosaveEnabled = false
+        let state = AppState(); state.modelContext = container.mainContext
+        let first = Meeting(title: "first")
+        let second = Meeting(title: "second")
+        func line(_ text: String, _ position: Double) -> AppState.LiveSegment {
+            .init(id: UUID(), text: text, speaker: 0, timestamp: position, isFinal: true)
+        }
+        func diskRows() throws -> [(id: UUID, texts: [String])] {
+            let reopened = try ModelContainer(for: Meeting.self, TranscriptSegment.self,
+                configurations: ModelConfiguration(url: storeURL))
+            // Copy values before the reopened context is released.
+            return try reopened.mainContext.fetch(FetchDescriptor<Meeting>()).map { ($0.id, $0.segments.map(\.text)) }
+        }
+        state.currentMeeting = first; state.liveSegments = [line("durable", 1)]
+        let initial = await state.saveCurrentMeetingAndWait(); XCTAssertTrue(initial)
+        state.persistenceSaveHandler = { _ in throw CocoaError(.fileWriteUnknown) }
+        state.liveSegments.append(line("retry tail", 2))
+        let failed = await state.saveCurrentMeetingAndWait(); XCTAssertFalse(failed)
+        XCTAssertEqual(try diskRows().first?.texts, ["durable"])
+        state.persistenceSaveHandler = { try $0.save() }
+        state.saveCurrentMeetingIfNeeded(onlyIfChanged: true)
+        state.liveSegments.append(line("latest first", 3))
+        state.saveCurrentMeetingIfNeeded(onlyIfChanged: true)
+        state.currentMeeting = second; state.liveSegments = [line("second meeting", 1)]
+        let recovered = await state.saveCurrentMeetingAndWait(); XCTAssertTrue(recovered)
+        let rows = try diskRows()
+        XCTAssertEqual(Set(rows.first { $0.id == first.id }!.texts), ["durable", "retry tail", "latest first"])
+        XCTAssertEqual(rows.first { $0.id == second.id }?.texts, ["second meeting"])
+        state.currentMeeting = first; state.liveSegments = [line("must not resurrect", 4)]
+        state.saveCurrentMeetingIfNeeded()
+        state.noteMeetingDeleted(first, createTombstone: false)
+        container.mainContext.delete(first); try container.mainContext.save()
+        state.currentMeeting = second; state.liveSegments = [line("second still here", 2)]
+        let fenced = await state.saveCurrentMeetingAndWait(); XCTAssertTrue(fenced)
+        XCTAssertEqual(try diskRows().map(\.id), [second.id])
+    }
+
+    @MainActor
+    func testReleased311StorePreservesContentAndAcceptsLanguageAndNameEvidence() throws {
+        let id = UUID()
+        try autoreleasepool {
+            let released = try ModelContainer(for: ReleasedStore311.Meeting.self, ReleasedStore311.TranscriptSegment.self, MeetingTombstone.self,
+                configurations: ModelConfiguration(url: storeURL))
+            let meeting = ReleasedStore311.Meeting(id: id, title: "Released 3.11 meeting", endTime: Date(),
+                segments: [ReleasedStore311.TranscriptSegment(text: "Original words", speaker: 1, timestamp: 12, isFinal: true, sourceRaw: "system")],
+                summaryText: "Existing summary", notes: "Existing notes")
+            meeting.language = "ru"; meeting.speakerNamesJSON = #"{"1":"Sarah Chen"}"#
+            meeting.speakerEmailsJSON = #"{"1":"sarah@example.com"}"#
+            meeting.syncExcluded = true; meeting.cloudRevision = 9
+            meeting.automaticCompletionID = UUID(); meeting.automaticCompletionOwner = "byok"
+            meeting.syncExtraJSON = #"{"future_field":"keep"}"#
+            released.mainContext.insert(meeting); try released.mainContext.save()
+        }
+        try autoreleasepool {
+            let upgraded = try ModelContainer(for: PersistentStore.schema, configurations: ModelConfiguration(url: storeURL))
+            let meeting = try XCTUnwrap(upgraded.mainContext.fetch(FetchDescriptor<Meeting>()).first)
+            XCTAssertEqual(meeting.id, id); XCTAssertEqual(meeting.title, "Released 3.11 meeting")
+            XCTAssertEqual(meeting.notes, "Existing notes"); XCTAssertEqual(meeting.summaryText, "Existing summary")
+            XCTAssertEqual(meeting.speakerNames["1"], "Sarah Chen"); XCTAssertEqual(meeting.speakerEmails["1"], "sarah@example.com")
+            XCTAssertTrue(meeting.speakerNameEvidence.isEmpty); XCTAssertNil(meeting.transcriptionModeRaw)
+            XCTAssertNil(meeting.segments.first?.languageCodeRaw); XCTAssertNil(meeting.segments.first?.languageEvidenceRaw)
+            XCTAssertEqual(meeting.language, "ru"); XCTAssertTrue(meeting.syncExcluded); XCTAssertEqual(meeting.cloudRevision, 9)
+            XCTAssertNotNil(meeting.automaticCompletionID); XCTAssertEqual(meeting.syncExtraJSON, #"{"future_field":"keep"}"#)
+            meeting.transcriptionModeRaw = "automatic"; meeting.speakerNameEvidence = ["1": "attendee"]
+            meeting.segments.first?.languageCodeRaw = "ru"; meeting.segments.first?.languageEvidenceRaw = "detected"
+            try upgraded.mainContext.save()
+        }
+        try autoreleasepool {
+            let reopened = try ModelContainer(for: PersistentStore.schema, configurations: ModelConfiguration(url: storeURL))
+            let meeting = try XCTUnwrap(reopened.mainContext.fetch(FetchDescriptor<Meeting>()).first)
+            XCTAssertEqual(meeting.segments.first?.text, "Original words")
+            XCTAssertEqual(meeting.segments.first?.languageCodeRaw, "ru")
+            XCTAssertEqual(meeting.speakerNameEvidence["1"], "attendee")
+            XCTAssertEqual(meeting.transcriptionModeRaw, "automatic")
+            let wire = MeetingSyncDocument.encode(meeting, segments: meeting.segments)
+            let roundtrip = try XCTUnwrap(MeetingSyncDocument.decode(wire))
+            let copyContainer = try TestSupport.makeInMemoryContainer()
+            XCTAssertEqual(MeetingSyncDocument.makeMeeting(roundtrip, in: copyContainer.mainContext).speakerNameEvidence["1"], "attendee")
+        }
+    }
+
     func testGarbageFileFailsAndIsLeftByteForByteIntact() throws {
         var garbage = Data(count: 4096)
         for i in 0..<garbage.count { garbage[i] = UInt8((i * 31 + 7) & 0xFF) }
@@ -202,4 +341,235 @@ final class PersistentStoreTests: XCTestCase {
         appState.notePersistentStore(.ready(container))
         XCTAssertNil(appState.persistentStoreFailure)
     }
+}
+
+// Stored declarations and initializers copied verbatim from released 3.11.0
+// 9b86e70a:Miniti/Models/Meeting.swift. Computed helpers are deliberately omitted.
+// Snapshot SHA256: d29e505d3e75fa5e1de05437266a6d8e0c8351ed11c45a0304c84d594985d015
+private enum ReleasedStore311 {
+@Model
+final class Meeting {
+    var id: UUID
+    var title: String
+    var startTime: Date
+    var endTime: Date?
+    @Relationship(deleteRule: .cascade) var segments: [TranscriptSegment]
+    var summaryText: String?
+    var actionItems: [String]
+    var keyDecisions: [String]
+    var topics: [String]
+    var discussionFlow: [String] = []
+    var notes: String = ""
+    var transcriptEditedAt: Date?
+    /// Name of the markdown file this meeting was last exported as, so a later export
+    /// after a rename replaces it instead of leaving two files (2.11.0).
+    var lastExportedMarkdownFilename: String?
+    /// Device-local webhook handoff. Never encoded into the cloud document.
+    var webhookCompletionJSON: String?
+    /// Device-local completed export checkpoint, never synced.
+    var automaticCompletionExportedAt: Date?
+    var automaticCompletionMarkdownExportedAt: Date?
+    /// Snapshot of the export choice at Stop. Enabling exports later is not a bulk export.
+    var automaticCompletionMarkdownRequested: Bool?
+    var automaticCompletionMarkdownFingerprint: String?
+    /// A recovered resumed draft must wait for a new Stop before refreshing exports.
+    var automaticCompletionSuspended: Bool?
+    var automaticCompletionID: UUID?
+    var automaticCompletionOwner: String?
+    var transcriptRevision: Int = 0
+    var isPinned: Bool = false
+    var insightsUpdatedAt: Date?
+    
+    var managedSessionId: String?
+    var language: String = "en"
+    
+    var folderID: UUID?
+    var folderManual: Bool?
+    var folderLocalOnly: Bool?
+    /// Baseline content for a pending folder-only edit; never sent over sync.
+    var folderEditContentFingerprint: String?
+    /// Last accepted cloud components, for independent content/folder merges. Local only.
+    var syncedContentFingerprint: String?
+    var syncedFolderFingerprint: String?
+    var calendarEventId: String?
+    /// The calendar event's own title, kept even if the meeting is renamed, so `title:`
+    /// search finds the call by what the calendar called it (2.11.0; nil before).
+    var calendarEventTitle: String?
+    var attendeesJSON: String?
+
+    // Import provenance. Optional fields keep existing SwiftData stores lightweight-migratable.
+    var externalSource: String?
+    var externalID: String?
+    var externalURL: String?
+    var importedAt: Date?
+    /// Where the audio was captured (`RecordingDevice` raw value), set when a recording starts
+    /// and carried through the cloud as `recorded_on`. Nil for meetings from before 3.1.0,
+    /// which the device filter therefore never matches.
+    var recordedOnRaw: String?
+    
+    // MEDDPICC fields
+    var meddpiccMetrics: String?
+    var meddpiccEconomicBuyer: String?
+    var meddpiccDecisionCriteria: String?
+    var meddpiccDecisionProcess: String?
+    var meddpiccPaperProcess: String?
+    var meddpiccIdentifiedPain: String?
+    var meddpiccChampion: String?
+    var meddpiccCompetition: String?
+    
+    // Suggested questions (JSON-encoded [SuggestedQuestion])
+    var suggestedQuestionsJSON: String?
+
+    // Templates specialist view: which built-in template this meeting uses, and its filled
+    // sections (JSON-encoded [String: String], section key -> text). Optional columns keep
+    // existing stores lightweight-migratable.
+    var insightTemplateID: String?
+    var templateSectionsJSON: String?
+    // JSON-encoded InsightTemplate for custom templates, so a meeting keeps rendering its
+    // sections after the template is edited or deleted (2.9.0). Nil for built-ins.
+    var templateDefinitionJSON: String?
+
+    // Docs topics + their resolved lookup cards (JSON-encoded [DocTopic])
+    var docTopicsJSON: String?
+
+    // Inferred speaker names (JSON-encoded [String: String] where key is speaker ID as string)
+    var speakerNamesJSON: String?
+
+    // Speaker IDs (as strings) that the user has manually named/overridden.
+    // Present entries — even if the name is the same as the inference — are excluded
+    // from automatic inference merges. JSON-encoded [String] for backward compat.
+    var speakerOverridesJSON: String?
+    /// Speaker id to attendee email, only for picks made by hand or received from another device
+    /// (3.2.0). Matches derived from the name and the attendee list are computed on read, see
+    /// `speakerEmail(for:)`, so they follow a rename without bookkeeping.
+    var speakerEmailsJSON: String?
+
+    // Legacy single-speaker "self" marker. Kept for SwiftData backward compat with meetings
+    // saved before multi-self support landed. New code should read/write `selfSpeakerIDs`.
+    var selfSpeakerID: Int?
+
+    // All speaker IDs the user has marked as themselves ("You"). JSON-encoded [Int].
+    // Supports the case where diarization splits one person across multiple speaker IDs —
+    // marking each of those IDs as "You" unifies their training stats and transcript label.
+    var selfSpeakerIDsJSON: String?
+
+    // Optional internal environment inference (InferredMeetingEnvironment raw value).
+    // Diagnostic metadata only — never user-facing, never required to load, trim,
+    // export, search, or regenerate insights. Nil (all legacy meetings) = unknown.
+    var inferredEnvironmentRaw: String?
+
+    // Cloud sync bookkeeping (3.0.0). All optional or defaulted so existing stores
+    // lightweight-migrate; none of it is read while cloud sync is off.
+    /// When the meeting last changed on any device, the last-writer-wins key on the wire.
+    /// Set by the sync engine when it notices a fingerprint change, or from the server.
+    var updatedAt: Date?
+    /// When this device last agreed with the cloud copy.
+    var syncedAt: Date?
+    /// Server revision of the cloud copy this device last saw; 0 = never synced.
+    var cloudRevision: Int = 0
+    /// Fingerprint of the content the cloud copy holds (what was last pushed or pulled).
+    var syncFingerprint: String?
+    /// Fingerprint the engine last observed locally; a difference from `syncFingerprint`
+    /// means the meeting is dirty.
+    var localFingerprint: String?
+    /// Never upload this meeting. Set for meetings recorded under private mode and by the
+    /// per-meeting "Keep off the cloud" action.
+    var syncExcluded: Bool = false
+    /// Explicit user request to put a retained local original back after cloud deletion.
+    /// Never populated from a downloaded sync document.
+    var cloudRestoreRequested: Bool = false
+    /// `skipped_too_large` or nil. Shown in Settings → Cloud.
+    var syncStateRaw: String?
+    /// Fields from another client (Linux) this build does not model, echoed back untouched.
+    var syncExtraJSON: String?
+    
+    init(
+        id: UUID = UUID(),
+        title: String = "new",
+        startTime: Date = Date(),
+        endTime: Date? = nil,
+        segments: [TranscriptSegment] = [],
+        summaryText: String? = nil,
+        actionItems: [String] = [],
+        keyDecisions: [String] = [],
+        topics: [String] = [],
+        discussionFlow: [String] = [],
+        notes: String = "",
+        transcriptEditedAt: Date? = nil,
+        transcriptRevision: Int = 0,
+        isPinned: Bool = false,
+        insightsUpdatedAt: Date? = nil,
+        externalSource: String? = nil,
+        externalID: String? = nil,
+        externalURL: String? = nil,
+        importedAt: Date? = nil,
+        meddpiccMetrics: String? = nil,
+        meddpiccEconomicBuyer: String? = nil,
+        meddpiccDecisionCriteria: String? = nil,
+        meddpiccDecisionProcess: String? = nil,
+        meddpiccPaperProcess: String? = nil,
+        meddpiccIdentifiedPain: String? = nil,
+        meddpiccChampion: String? = nil,
+        meddpiccCompetition: String? = nil
+    ) {
+        self.id = id
+        self.title = title
+        self.startTime = startTime
+        self.endTime = endTime
+        self.segments = segments
+        self.summaryText = summaryText
+        self.actionItems = actionItems
+        self.keyDecisions = keyDecisions
+        self.topics = topics
+        self.discussionFlow = discussionFlow
+        self.notes = notes
+        self.transcriptEditedAt = transcriptEditedAt
+        self.transcriptRevision = transcriptRevision
+        self.isPinned = isPinned
+        self.insightsUpdatedAt = insightsUpdatedAt
+        self.externalSource = externalSource
+        self.externalID = externalID
+        self.externalURL = externalURL
+        self.importedAt = importedAt
+        self.meddpiccMetrics = meddpiccMetrics
+        self.meddpiccEconomicBuyer = meddpiccEconomicBuyer
+        self.meddpiccDecisionCriteria = meddpiccDecisionCriteria
+        self.meddpiccDecisionProcess = meddpiccDecisionProcess
+        self.meddpiccPaperProcess = meddpiccPaperProcess
+        self.meddpiccIdentifiedPain = meddpiccIdentifiedPain
+        self.meddpiccChampion = meddpiccChampion
+        self.meddpiccCompetition = meddpiccCompetition
+    }
+}
+@Model
+final class TranscriptSegment {
+    var id: UUID
+    var text: String
+    var speaker: Int
+    var timestamp: TimeInterval
+    var isFinal: Bool
+    var confidence: Double
+    /// Explicit capture source (TranscriptSource raw value). Optional and additive so
+    /// existing stores lightweight-migrate; nil (all legacy segments) falls back to the
+    /// reserved mic ID range where source matters.
+    var sourceRaw: String?
+
+    init(
+        id: UUID = UUID(),
+        text: String,
+        speaker: Int = 0,
+        timestamp: TimeInterval,
+        isFinal: Bool = false,
+        confidence: Double = 1.0,
+        sourceRaw: String? = nil
+    ) {
+        self.id = id
+        self.text = text
+        self.speaker = speaker
+        self.timestamp = timestamp
+        self.isFinal = isFinal
+        self.confidence = confidence
+        self.sourceRaw = sourceRaw
+    }
+}
 }
