@@ -305,6 +305,7 @@ final class CloudSyncEngine: ObservableObject {
     /// After an await: the pass may continue only if nothing took its authority away.
     private func check(_ context: PassContext) throws {
         guard isCurrent(context) else { throw CloudSyncError.superseded }
+        guard host?.cloudOwnershipReady != false else { throw CancellationError() }
     }
 
     /// Cursor writes belong to the captured account, and only while that context holds.
@@ -365,8 +366,8 @@ final class CloudSyncEngine: ObservableObject {
 
     private func effectivePause() -> CloudSyncPause? {
         if deviceRemoved { return .deviceRemoved }
-        if host?.cloudOwnershipReady == false { return .unavailable }
-        return host?.cloudPauseReason
+        if let reason = host?.cloudPauseReason { return reason }
+        return host?.cloudOwnershipReady == false ? .unavailable : nil
     }
 
     /// Something committed locally: push soon.
@@ -505,10 +506,6 @@ final class CloudSyncEngine: ObservableObject {
     private func pass(reason: String, refreshStatus: Bool) async {
         guard let host, let transport, host.cloudModelContext != nil else { return }
         host.cloudReconcileOwnershipIdentity()
-        guard host.cloudOwnershipReady else {
-            phase = .paused(.unavailable)
-            return
-        }
         if let reason = effectivePause() {
             phase = .paused(reason)
             return

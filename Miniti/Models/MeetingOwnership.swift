@@ -24,6 +24,11 @@ struct DataOwnershipCapability: Decodable, Equatable {
     let ready: Bool
 }
 
+struct MeetingOwnershipRequestIdentity: Equatable {
+    let account: String
+    let credential: Int
+}
+
 /// Owns the identity invariant independently of whether an account-review sheet appeared.
 @MainActor
 final class MeetingOwnershipController {

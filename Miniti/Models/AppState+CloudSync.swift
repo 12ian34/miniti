@@ -107,26 +107,42 @@ extension AppState: CloudSyncHost {
              (usageInfo?.integrationOwnership?.revision == 1 && usageInfo?.integrationOwnership?.ready == true))
         guard meetingOwnership.observe(account: account, latch: freshReady) else { return }
         guard meetingOwnership.active, !meetingOwnership.ready(for: account), let account,
-              appMode == .managed, let service = minitiAPIService, !Self.isRunningUnderXCTest else { return }
+              appMode == .managed else {
+            meetingOwnershipRefreshTask?.cancel()
+            meetingOwnershipRefreshTask = nil
+            meetingOwnershipRefreshIdentity = nil
+            return
+        }
+        let identity = MeetingOwnershipRequestIdentity(account: account, credential: clientAuthManager.credentialGeneration)
+        if meetingOwnershipRefreshIdentity == identity { return }
+        let loadManifest: () async throws -> CloudManifest
+        if let injected = meetingOwnershipManifestForTesting { loadManifest = injected }
+        else {
+            guard !Self.isRunningUnderXCTest, let service = minitiAPIService else { return }
+            loadManifest = { try await service.manifest() }
+        }
         meetingOwnershipRefreshTask?.cancel()
-        let credential = clientAuthManager.credentialGeneration
+        meetingOwnershipRefreshIdentity = identity
         meetingOwnershipRefreshTask = Task { @MainActor [weak self] in
             guard let self else { return }
-            _ = await meetingOwnership.initialize(account: account, stillAuthorized: {
-                self.clientAuthManager.status.accountID == account && self.clientAuthManager.credentialGeneration == credential
-            }) {
-                let result = try await service.manifest()
-                guard !Task.isCancelled, self.clientAuthManager.status.accountID == account,
-                      self.clientAuthManager.credentialGeneration == credential else { throw CloudSyncError.superseded }
-                return result
+            defer {
+                if meetingOwnershipRefreshIdentity == identity {
+                    meetingOwnershipRefreshTask = nil
+                    meetingOwnershipRefreshIdentity = nil
+                }
             }
+            _ = await meetingOwnership.initialize(account: account, stillAuthorized: {
+                self.clientAuthManager.status.accountID == account && self.clientAuthManager.credentialGeneration == identity.credential
+            }, manifest: loadManifest)
             refreshCloudSyncState()
         }
     }
 
     var cloudOwnershipActive: Bool { meetingOwnership.active }
-    var cloudOwnershipReady: Bool { usageInfo?.ownershipStatusUnavailable != true && meetingOwnership.ready(for: cloudAccountID) }
-    func cloudReconcileOwnershipIdentity() { _ = meetingOwnership.observe(account: clientAuthManager.status.accountID) }
+    // A failed capability read blocks changed-account transitions, not already scoped sync.
+    var cloudOwnershipReady: Bool { meetingOwnership.ready(for: cloudAccountID) }
+    func cloudReconcileOwnershipIdentity() { refreshMeetingOwnership() }
+
     func cloudAllows(_ meeting: Meeting) -> Bool { meetingOwnership.allows(meeting, account: cloudAccountID) }
     func cloudAllows(_ tombstone: MeetingTombstone) -> Bool { meetingOwnership.allows(tombstone, account: cloudAccountID) }
 

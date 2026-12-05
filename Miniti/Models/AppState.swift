@@ -1209,6 +1209,9 @@ final class AppState: ObservableObject {
     // MARK: - Managed Mode State
     let meetingOwnership = MeetingOwnershipController()
     var meetingOwnershipRefreshTask: Task<Void, Never>?
+    var meetingOwnershipRefreshIdentity: MeetingOwnershipRequestIdentity?
+    /// Injected only by isolated AppState tests; the real test host never calls the network.
+    var meetingOwnershipManifestForTesting: (() async throws -> CloudManifest)?
     @Published var usageInfo: MinitiAPIService.UsageInfo? {
         didSet {
             refreshMeetingOwnership()

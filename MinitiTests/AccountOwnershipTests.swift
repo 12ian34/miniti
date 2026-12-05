@@ -1,4 +1,5 @@
 import Foundation
+import SwiftData
 import XCTest
 #if IOS_TEST_TARGET
 @testable import MinitiMobile
@@ -557,6 +558,53 @@ final class AccountOwnershipTests: XCTestCase {
         XCTAssertEqual(app.managedEnrollmentError, "Update miniti to change accounts.")
         XCTAssertEqual(app.clientAuthStatus.accountID, "acct_test", "a refused move changes nothing")
         XCTAssertFalse(app.accountTransitionInFlight)
+    }
+
+    @MainActor
+    func testOwnershipWiringLatchesRetriesOnPollAndDeduplicatesManifest() async throws {
+        let app = AppState()
+        app.appModeRaw = AppMode.managed.rawValue
+        app.clientAuthManager = manager()
+        app.refreshClientAuthStatus()
+        let container = try TestSupport.makeInMemoryContainer()
+        app.modelContext = container.mainContext
+        let row = Meeting(title: "Before sign-out", endTime: Date())
+        container.mainContext.insert(row)
+        try container.mainContext.save()
+        var calls = 0
+        app.meetingOwnershipManifestForTesting = {
+            calls += 1
+            throw CloudSyncError.offline
+        }
+        app.usageInfo = try Self.usage(["data_ownership_policy": 1])
+        await app.meetingOwnershipRefreshTask?.value
+        XCTAssertTrue(app.cloudOwnershipActive)
+        XCTAssertFalse(app.cloudOwnershipReady)
+        XCTAssertEqual(calls, 1)
+        let gate = CallGate()
+        gate.holdNames = ["manifest"]
+        app.meetingOwnershipManifestForTesting = {
+            calls += 1
+            await gate.wait("manifest")
+            return CloudManifest(entries: [], latestSeq: 0)
+        }
+        // This is the production poll entry point, including when ordinary sync is paused.
+        app.cloudReconcileOwnershipIdentity()
+        try await TestSupport.waitUntil { gate.held == 1 }
+        app.refreshMeetingOwnership()
+        app.refreshMeetingOwnership()
+        XCTAssertEqual(calls, 2, "refreshes share the current account/credential request")
+        gate.release()
+        await app.meetingOwnershipRefreshTask?.value
+        XCTAssertTrue(app.cloudOwnershipReady)
+        app.usageInfo = try Self.usage(["ownership_status_unavailable": true])
+        XCTAssertTrue(app.cloudOwnershipReady, "capability failure does not block already scoped ordinary sync")
+        app.clientAuthManager = TestSupport.unenrolledAuthManager(session: session)
+        app.usageInfo = nil // sign-out ordering: clear usage before resetting bookkeeping
+        XCTAssertEqual(row.cloudAccountID, "acct_test")
+        app.refreshClientAuthStatus()
+        XCTAssertFalse(app.cloudOwnershipReady)
+        XCTAssertEqual(app.meetingOwnership.state?.eligibilityAccountID, "acct_test")
     }
 
     // MARK: - Fixtures for signed transactions

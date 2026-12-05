@@ -3018,6 +3018,55 @@ final class MeetingOwnershipTests: XCTestCase {
         XCTAssertFalse(ownership.ready(for: "B"))
     }
 
+    func testOwnershipLatchDuringPullPreservesCursorAndPendingDeletion() async throws {
+        let (host, ownership) = try setup()
+        host.cloudAccountID = "A"
+        _ = ownership.observe(account: "A")
+        let meeting = row(host)
+        let transport = FakeCloudTransport(), engine = CloudSyncEngine()
+        engine.host = host; engine.transport = transport
+        engine.defaults = UserDefaults(suiteName: "ownership-\(UUID())")!
+        await engine.sync(reason: "manual")
+        let cursorKey = CloudSyncEngine.cursorKey("A")
+        let cursor = engine.defaults.integer(forKey: cursorKey)
+        let deleted = Meeting(title: "Deleted in a prior session", endTime: Date())
+        let id = transport.seed(MeetingSyncDocument.encode(deleted, segments: []), updatedAt: Date())
+        // Hold a real pull, then latch before applying its reply. No session-only delete set.
+        transport.gate.holdNames = ["changes"]
+        let task = Task { await engine.sync(reason: "poll") }
+        try await TestSupport.waitUntil { transport.gate.held == 1 }
+        host.context.insert(MeetingTombstone(id: id, cloudRevision: 1))
+        try host.context.save()
+        XCTAssertTrue(ownership.observe(account: "A", latch: true))
+        transport.gate.release()
+        await task.value
+        XCTAssertEqual(engine.defaults.integer(forKey: cursorKey), cursor)
+        XCTAssertNil(host.meeting(id), "a closed ownership gate must not resurrect the pending deletion")
+        XCTAssertEqual(host.cloudFetchTombstones()?.count, 1)
+        XCTAssertEqual(engine.phase, .paused(.unavailable))
+        let initialized = await initialize(ownership, account: "A", ids: [meeting.id, id])
+        XCTAssertTrue(initialized)
+        await engine.sync(reason: "manual")
+        XCTAssertEqual(transport.rows[id]?.deleted, true)
+        XCTAssertNil(host.meeting(id))
+        XCTAssertTrue(host.cloudFetchTombstones()?.isEmpty == true)
+    }
+
+    func testOwnershipInitializationDoesNotMaskExistingPauseReasons() async throws {
+        let (host, ownership) = try setup()
+        host.cloudAccountID = "A"
+        _ = ownership.observe(account: "A", latch: true)
+        let engine = CloudSyncEngine()
+        engine.host = host; engine.transport = FakeCloudTransport()
+        for reason in [CloudSyncPause.off, .notEnrolled, .notPro, .notManaged] {
+            host.pause = reason
+            engine.refreshPause()
+            XCTAssertEqual(engine.phase, .paused(reason))
+            await engine.sync(reason: "poll")
+            XCTAssertEqual(engine.phase, .paused(reason))
+        }
+    }
+
     func testOwnedElsewhereIsTerminalAndCannotStarveLaterUploads() async throws {
         let (host, ownership) = try setup()
         host.cloudAccountID = "A"
