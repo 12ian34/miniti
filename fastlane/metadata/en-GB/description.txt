@@ -1,6 +1,7 @@
 miniti is an AI meeting assistant and speaking coach for iPhone and iPad. Record a meeting, get a live transcript with names, clear insights as you go, and coaching that helps you speak better over time.
 
 LIVE TRANSCRIPTION
+- Automatic follows language changes during a call. Choose a fixed language whenever you prefer
 - Real-time transcript in 11 languages: English, Spanish, French, German, Portuguese, Italian, Dutch, Swedish, Greek, Polish and Russian
 - Speaker separation, with real names worked out from the conversation and your calendar. Rename anyone yourself
 - Optional on-device speaker separation on iPhone and iPad
@@ -17,6 +18,7 @@ AI MEETING INSIGHTS
 - Investigate: look up a company, person or term from the conversation when you ask
 
 SPEECH COACHING
+- Home stats for your recordings, questions and filler words
 - Filler words, talk ratio, pace, longest monologue, questions asked and clarity
 - Trends across meetings, with examples from your own transcripts
 - Optional live nudges when you talk too long or your filler rate climbs

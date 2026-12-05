@@ -1,6 +1,6 @@
 # Changelog
 
-### Unreleased - v3.12.0
+### 2026-12-05 - v3.12.0
 
 - new: (iOS) view your recording stats from home
 - new: (macOS) select a Coaching chart point to see its date and value
