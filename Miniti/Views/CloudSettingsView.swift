@@ -272,7 +272,7 @@ struct CloudSettingsSections: View {
                     .font(.caption).foregroundStyle(.secondary)
             }
             if !engine.skippedMeetingIDs.isEmpty {
-                Text("\(engine.skippedMeetingIDs.count) meeting\(engine.skippedMeetingIDs.count == 1 ? "" : "s") too large for the cloud and kept on this device only.")
+                Text("\(engine.skippedMeetingIDs.count) meeting\(engine.skippedMeetingIDs.count == 1 ? "" : "s") could not upload. Check recent cloud activity for details.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

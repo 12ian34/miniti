@@ -60,6 +60,7 @@ final class FakeCloudTransport: CloudSyncTransport, @unchecked Sendable {
         let units = Array(text.utf16)
         return units.count <= limit ? text : String(decoding: units.prefix(limit), as: UTF16.self)
     }
+    var refusesForeignOwner = false
     var failNext: CloudSyncError?
     /// An error the engine has no case for, to reach its last catch.
     var failNextUnknown: Error?
@@ -146,6 +147,7 @@ final class FakeCloudTransport: CloudSyncTransport, @unchecked Sendable {
 
     func putMeeting(id: UUID, baseRevision: Int, document data: Data, restoreDeleted: Bool = false) async throws -> CloudPutResult {
         calls.append("put"); await gate.wait("put"); try throwIfArmed()
+        if refusesForeignOwner { return .ownedElsewhere }
         var document = (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) ?? [:]
         if appliesServerDocumentRules {
             for key in ["external_source", "external_id"] {
@@ -237,6 +239,12 @@ final class TestCloudHost: CloudSyncHost {
     var fetchFails = false
     var commitFails = false
     var cloudAccountID: String? = "acct_test"
+    var ownership: MeetingOwnershipController?
+    var cloudOwnershipActive: Bool { ownership?.active ?? false }
+    var cloudOwnershipReady: Bool { ownership?.ready(for: cloudAccountID) ?? true }
+    func cloudReconcileOwnershipIdentity() { _ = ownership?.observe(account: cloudAccountID) }
+    func cloudAllows(_ meeting: Meeting) -> Bool { ownership?.allows(meeting, account: cloudAccountID) ?? true }
+    func cloudAllows(_ tombstone: MeetingTombstone) -> Bool { ownership?.allows(tombstone, account: cloudAccountID) ?? true }
     var deleted: Set<UUID> = []
     var inserted: [UUID] = []
     var changedCount = 0
@@ -2893,5 +2901,166 @@ final class AccountCloudSwitchWriterTests: XCTestCase {
         await server.release()
         XCTAssertEqual(server.received, ["A:on", "A:on"])
         XCTAssertEqual(server.outcomes, ["failed", "confirmed A:on v1"])
+    }
+}
+
+@MainActor
+final class MeetingOwnershipTests: XCTestCase {
+    private func setup() throws -> (TestCloudHost, MeetingOwnershipController) {
+        let host = try TestCloudHost(), ownership = MeetingOwnershipController()
+        host.ownership = ownership
+        ownership.configure(context: host.context) { [weak host] mutate in host?.cloudCommit(mutate) ?? false }
+        return (host, ownership)
+    }
+    private func row(_ host: TestCloudHost, owner: String? = nil) -> Meeting {
+        let meeting = Meeting(title: "Synthetic ownership", endTime: Date())
+        meeting.cloudAccountID = owner
+        host.context.insert(meeting); try? host.context.save()
+        return meeting
+    }
+    private func initialize(_ ownership: MeetingOwnershipController, account: String, ids: [UUID] = []) async -> Bool {
+        await ownership.initialize(account: account) {
+            CloudManifest(entries: ids.map { CloudManifestEntry(id: $0, revision: 1, updatedAt: nil, deleted: false) }, latestSeq: 0)
+        }
+    }
+
+    func testLegacyTransitionsDoNotStampUntilActivationAndManifestNeverReassignsOwner() async throws {
+        let (host, ownership) = try setup()
+        let legacy = row(host), known = row(host, owner: "A")
+        XCTAssertTrue(ownership.observe(account: "A"))
+        XCTAssertTrue(ownership.observe(account: "B"))
+        XCTAssertNil(legacy.cloudAccountID)
+        XCTAssertTrue(ownership.observe(account: "B", latch: true))
+        XCTAssertFalse(ownership.ready(for: "B"))
+        let completed = await initialize(ownership, account: "B", ids: [legacy.id, known.id])
+        XCTAssertTrue(completed)
+        XCTAssertEqual(legacy.cloudAccountID, "B"); XCTAssertEqual(known.cloudAccountID, "A")
+        XCTAssertTrue(ownership.allows(legacy, account: "B")); XCTAssertFalse(ownership.allows(known, account: "B"))
+    }
+
+    func testUnreviewedChangeWhileInitializationPendingFencesRowsAndRejoiningRestoresEligibility() async throws {
+        let (host, ownership) = try setup()
+        let unknown = row(host)
+        XCTAssertTrue(ownership.observe(account: "A", latch: true))
+        XCTAssertFalse(ownership.ready(for: "A"))
+        XCTAssertTrue(ownership.observe(account: "B"))
+        XCTAssertEqual(unknown.cloudAccountID, "A")
+        let b = await initialize(ownership, account: "B")
+        XCTAssertTrue(b); XCTAssertFalse(ownership.allows(unknown, account: "B"))
+        XCTAssertTrue(ownership.observe(account: "A"))
+        let a = await initialize(ownership, account: "A")
+        XCTAssertTrue(a); XCTAssertTrue(ownership.allows(unknown, account: "A"))
+    }
+
+    func testSignOutBoundaryRetainsPriorAccountWithoutAttributingLaterAccountlessRows() async throws {
+        let (host, ownership) = try setup()
+        let previous = row(host), tombstone = MeetingTombstone(id: UUID(), cloudRevision: 3)
+        host.context.insert(tombstone)
+        XCTAssertTrue(ownership.observe(account: "A", latch: true))
+        XCTAssertTrue(ownership.observe(account: nil))
+        XCTAssertEqual(ownership.state?.eligibilityAccountID, "A")
+        XCTAssertEqual(previous.cloudAccountID, "A"); XCTAssertEqual(tombstone.cloudAccountID, "A")
+        let accountless = row(host)
+        XCTAssertTrue(ownership.observe(account: "B"))
+        let completed = await initialize(ownership, account: "B")
+        XCTAssertTrue(completed)
+        XCTAssertNil(accountless.cloudAccountID)
+        XCTAssertTrue(ownership.allows(accountless, account: "B")); XCTAssertFalse(ownership.allows(previous, account: "B"))
+        XCTAssertFalse(ownership.allows(tombstone, account: "B"))
+    }
+
+    func testDefinitiveNoCloudInitializesButOfflineAndOldCredentialDoNot() async throws {
+        for refusal in [CloudSyncError.proRequired, .notAvailableYet, .requiresManaged] {
+            let (host, ownership) = try setup()
+            let unknown = row(host)
+            _ = ownership.observe(account: "A", latch: true)
+            let completed = await ownership.initialize(account: "A") { throw refusal }
+            XCTAssertTrue(completed); XCTAssertNil(unknown.cloudAccountID)
+            XCTAssertTrue(ownership.allows(unknown, account: "A"))
+        }
+        let (host, ownership) = try setup()
+        let unknown = row(host)
+        _ = ownership.observe(account: "A", latch: true)
+        let offline = await ownership.initialize(account: "A") { throw CloudSyncError.offline }
+        XCTAssertFalse(offline); XCTAssertFalse(ownership.ready(for: "A")); XCTAssertFalse(unknown.cloudOwnershipInitialized)
+        let replaced = await ownership.initialize(account: "A", stillAuthorized: { false }) { throw CloudSyncError.proRequired }
+        XCTAssertFalse(replaced)
+        let repaired = await initialize(ownership, account: "A")
+        XCTAssertTrue(repaired); XCTAssertNil(unknown.cloudAccountID)
+        _ = ownership.observe(account: "A") // same-account key repair
+        XCTAssertNil(unknown.cloudAccountID)
+    }
+
+    func testFailedReconciliationSaveBlocksUploadUntilDurableRetry() async throws {
+        let (host, ownership) = try setup()
+        let meeting = row(host)
+        _ = ownership.observe(account: "A", latch: true)
+        let initialized = await initialize(ownership, account: "A")
+        XCTAssertTrue(initialized)
+        host.commitFails = true
+        XCTAssertFalse(ownership.observe(account: "B"))
+        XCTAssertFalse(ownership.ready(for: "B")); XCTAssertFalse(ownership.allows(meeting, account: "B"))
+        host.commitFails = false
+        XCTAssertTrue(ownership.observe(account: "B"))
+        let b = await initialize(ownership, account: "B")
+        XCTAssertTrue(b); XCTAssertEqual(meeting.cloudAccountID, "A")
+    }
+
+    func testHeldManifestCannotInitializeAnotherAccount() async throws {
+        let (host, ownership) = try setup()
+        let meeting = row(host)
+        _ = ownership.observe(account: "A", latch: true)
+        let completed = await ownership.initialize(account: "A") {
+            _ = ownership.observe(account: "B")
+            return CloudManifest(entries: [CloudManifestEntry(id: meeting.id, revision: 1, updatedAt: nil, deleted: false)], latestSeq: 0)
+        }
+        XCTAssertFalse(completed); XCTAssertEqual(meeting.cloudAccountID, "A")
+        XCTAssertFalse(ownership.ready(for: "B"))
+    }
+
+    func testOwnedElsewhereIsTerminalAndCannotStarveLaterUploads() async throws {
+        let (host, ownership) = try setup()
+        host.cloudAccountID = "A"
+        let meeting = row(host)
+        _ = ownership.observe(account: "A", latch: true)
+        let completed = await initialize(ownership, account: "A")
+        XCTAssertTrue(completed)
+        let transport = FakeCloudTransport(), engine = CloudSyncEngine()
+        transport.refusesForeignOwner = true
+        engine.host = host; engine.transport = transport
+        engine.defaults = UserDefaults(suiteName: "ownership-\(UUID())")!
+        await engine.sync(reason: "manual")
+        XCTAssertEqual(meeting.syncStateRaw, "skipped_owned_elsewhere")
+        let count = transport.calls.filter { $0 == "put" }.count
+        meeting.title = "Edited locally"; try host.context.save()
+        transport.refusesForeignOwner = false
+        let later = row(host)
+        engine.noteLocalChange()
+        await engine.sync(reason: "manual")
+        XCTAssertEqual(transport.calls.filter { $0 == "put" }.count, count + 1)
+        XCTAssertEqual(later.cloudAccountID, "A"); XCTAssertGreaterThan(later.cloudRevision, 0)
+        XCTAssertEqual(meeting.title, "Edited locally")
+    }
+
+    func testActiveResetPreservesForeignRevisionsAndEngineDoesNotUploadOrDeleteThem() async throws {
+        let (host, ownership) = try setup()
+        host.cloudAccountID = "A"
+        let meeting = row(host); meeting.cloudRevision = 8
+        let tombstone = MeetingTombstone(id: UUID(), cloudRevision: 2)
+        host.context.insert(tombstone)
+        _ = ownership.observe(account: "A", latch: true)
+        let a = await initialize(ownership, account: "A")
+        XCTAssertTrue(a)
+        let transport = FakeCloudTransport(), engine = CloudSyncEngine()
+        engine.host = host; engine.transport = transport
+        engine.defaults = UserDefaults(suiteName: "ownership-\(UUID())")!
+        host.cloudAccountID = "B"
+        engine.resetBookkeeping()
+        let b = await initialize(ownership, account: "B")
+        XCTAssertTrue(b)
+        await engine.sync(reason: "manual")
+        XCTAssertEqual(meeting.cloudAccountID, "A"); XCTAssertEqual(meeting.cloudRevision, 8)
+        XCTAssertEqual(tombstone.cloudAccountID, "A"); XCTAssertNotNil(tombstone.modelContext)
+        XCTAssertTrue(transport.calls.allSatisfy { !$0.hasPrefix("put") && !$0.hasPrefix("delete") })
     }
 }

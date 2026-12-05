@@ -808,6 +808,7 @@ final class AppState: ObservableObject {
                         })
                     }
                 }
+                configureMeetingOwnership()
                 configureCloudSyncIfNeeded()
                 if !Self.isRunningUnderXCTest {
                     reconcileWebhookCompletions()
@@ -1206,8 +1207,11 @@ final class AppState: ObservableObject {
     @Published var requiresForceUpdate = false
     
     // MARK: - Managed Mode State
+    let meetingOwnership = MeetingOwnershipController()
+    var meetingOwnershipRefreshTask: Task<Void, Never>?
     @Published var usageInfo: MinitiAPIService.UsageInfo? {
         didSet {
+            refreshMeetingOwnership()
             refreshCloudSyncState()
             #if os(iOS)
             if (usageInfo?.minutesRemaining ?? 0) > (oldValue?.minutesRemaining ?? 0), !Self.isRunningUnderXCTest {
@@ -8084,7 +8088,7 @@ final class AppState: ObservableObject {
         // While cloud is on, every delete leaves a tombstone, even for a meeting whose first
         // upload is still in flight (a delete of an id the cloud never saw is a cheap no-op).
         if createTombstone, meeting.cloudRevision > 0 || cloudSyncEnabled, let modelContext {
-            modelContext.insert(MeetingTombstone(id: meeting.id, cloudRevision: meeting.cloudRevision))
+            modelContext.insert(MeetingTombstone(id: meeting.id, cloudRevision: meeting.cloudRevision, cloudAccountID: meeting.cloudAccountID ?? cloudAccountID))
         }
     }
 
@@ -12698,6 +12702,8 @@ final class AppState: ObservableObject {
         enrollmentRetryAt = enrollmentCoordinator.deferredUntil
         let status = clientAuthManager.status
         clientAuthStatus = status
+        _ = meetingOwnership.observe(account: status.accountID)
+        refreshMeetingOwnership()
         let previousFolderOwner = meetingFolders.owner
         meetingFolders.selectOwner(appMode == .managed ? status.accountID : nil)
         if meetingFolders.owner != previousFolderOwner {

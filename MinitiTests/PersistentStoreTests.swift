@@ -206,9 +206,9 @@ final class PersistentStoreTests: XCTestCase {
 
     @MainActor
     func testReleased311StorePreservesContentAndAcceptsLanguageAndNameEvidence() throws {
-        let id = UUID()
+        let id = UUID(), tombstoneID = UUID()
         try autoreleasepool {
-            let released = try ModelContainer(for: ReleasedStore311.Meeting.self, ReleasedStore311.TranscriptSegment.self, MeetingTombstone.self,
+            let released = try ModelContainer(for: ReleasedStore311.Meeting.self, ReleasedStore311.TranscriptSegment.self, ReleasedStore311.MeetingTombstone.self,
                 configurations: ModelConfiguration(url: storeURL))
             let meeting = ReleasedStore311.Meeting(id: id, title: "Released 3.11 meeting", endTime: Date(),
                 segments: [ReleasedStore311.TranscriptSegment(text: "Original words", speaker: 1, timestamp: 12, isFinal: true, sourceRaw: "system")],
@@ -218,7 +218,9 @@ final class PersistentStoreTests: XCTestCase {
             meeting.syncExcluded = true; meeting.cloudRevision = 9
             meeting.automaticCompletionID = UUID(); meeting.automaticCompletionOwner = "byok"
             meeting.syncExtraJSON = #"{"future_field":"keep"}"#
-            released.mainContext.insert(meeting); try released.mainContext.save()
+            released.mainContext.insert(meeting)
+            released.mainContext.insert(ReleasedStore311.MeetingTombstone(id: tombstoneID, cloudRevision: 4))
+            try released.mainContext.save()
         }
         try autoreleasepool {
             let upgraded = try ModelContainer(for: PersistentStore.schema, configurations: ModelConfiguration(url: storeURL))
@@ -230,6 +232,13 @@ final class PersistentStoreTests: XCTestCase {
             XCTAssertNil(meeting.segments.first?.languageCodeRaw); XCTAssertNil(meeting.segments.first?.languageEvidenceRaw)
             XCTAssertEqual(meeting.language, "ru"); XCTAssertTrue(meeting.syncExcluded); XCTAssertEqual(meeting.cloudRevision, 9)
             XCTAssertNotNil(meeting.automaticCompletionID); XCTAssertEqual(meeting.syncExtraJSON, #"{"future_field":"keep"}"#)
+            let tombstone = try XCTUnwrap(upgraded.mainContext.fetch(FetchDescriptor<MeetingTombstone>()).first)
+            XCTAssertEqual(tombstone.id, tombstoneID); XCTAssertEqual(tombstone.cloudRevision, 4); XCTAssertNil(tombstone.cloudAccountID)
+            tombstone.cloudAccountID = "A"
+            XCTAssertNil(meeting.cloudAccountID); XCTAssertFalse(meeting.cloudOwnershipInitialized); XCTAssertNil(meeting.cloudOriginRaw)
+            let ownership = MeetingOwnershipState(); ownership.policyLatched = true; ownership.observedAccountID = "A"; ownership.eligibilityAccountID = "A"
+            ownership.initializedAccounts = ["A"]; upgraded.mainContext.insert(ownership)
+            meeting.cloudAccountID = "A"; meeting.cloudOwnershipInitialized = true
             meeting.transcriptionModeRaw = "automatic"; meeting.speakerNameEvidence = ["1": "attendee"]
             meeting.segments.first?.languageCodeRaw = "ru"; meeting.segments.first?.languageEvidenceRaw = "detected"
             try upgraded.mainContext.save()
@@ -237,6 +246,10 @@ final class PersistentStoreTests: XCTestCase {
         try autoreleasepool {
             let reopened = try ModelContainer(for: PersistentStore.schema, configurations: ModelConfiguration(url: storeURL))
             let meeting = try XCTUnwrap(reopened.mainContext.fetch(FetchDescriptor<Meeting>()).first)
+            XCTAssertEqual(try reopened.mainContext.fetch(FetchDescriptor<MeetingTombstone>()).first?.cloudAccountID, "A")
+            XCTAssertEqual(meeting.cloudAccountID, "A"); XCTAssertTrue(meeting.cloudOwnershipInitialized)
+            let ownership = try XCTUnwrap(reopened.mainContext.fetch(FetchDescriptor<MeetingOwnershipState>()).first)
+            XCTAssertTrue(ownership.policyLatched); XCTAssertEqual(ownership.eligibilityAccountID, "A"); XCTAssertEqual(ownership.initializedAccounts, ["A"])
             XCTAssertEqual(meeting.segments.first?.text, "Original words")
             XCTAssertEqual(meeting.segments.first?.languageCodeRaw, "ru")
             XCTAssertEqual(meeting.speakerNameEvidence["1"], "attendee")
@@ -245,6 +258,37 @@ final class PersistentStoreTests: XCTestCase {
             let roundtrip = try XCTUnwrap(MeetingSyncDocument.decode(wire))
             let copyContainer = try TestSupport.makeInMemoryContainer()
             XCTAssertEqual(MeetingSyncDocument.makeMeeting(roundtrip, in: copyContainer.mainContext).speakerNameEvidence["1"], "attendee")
+        }
+    }
+
+    @MainActor
+    func testOwnershipIdentityFenceSurvivesDiskReopenBeforeInitialization() throws {
+        let id = UUID()
+        try autoreleasepool {
+            let container = try ModelContainer(for: PersistentStore.schema, configurations: ModelConfiguration(url: storeURL))
+            let context = container.mainContext
+            context.autosaveEnabled = false
+            context.insert(Meeting(id: id, title: "Unpushed", endTime: Date()))
+            let ownership = MeetingOwnershipController()
+            ownership.configure(context: context) { mutate in mutate(); do { try context.save(); return true } catch { return false } }
+            XCTAssertTrue(ownership.observe(account: "A", latch: true))
+            XCTAssertFalse(ownership.ready(for: "A"))
+        }
+        try autoreleasepool {
+            let container = try ModelContainer(for: PersistentStore.schema, configurations: ModelConfiguration(url: storeURL))
+            let context = container.mainContext
+            let ownership = MeetingOwnershipController()
+            ownership.configure(context: context) { mutate in mutate(); do { try context.save(); return true } catch { return false } }
+            XCTAssertTrue(ownership.observe(account: "B"))
+            let row = try XCTUnwrap(context.fetch(FetchDescriptor<Meeting>()).first)
+            XCTAssertEqual(row.id, id); XCTAssertEqual(row.cloudAccountID, "A")
+            XCTAssertFalse(ownership.allows(row, account: "B"))
+        }
+        try autoreleasepool {
+            let container = try ModelContainer(for: PersistentStore.schema, configurations: ModelConfiguration(url: storeURL))
+            let state = try XCTUnwrap(container.mainContext.fetch(FetchDescriptor<MeetingOwnershipState>()).first)
+            XCTAssertEqual(state.observedAccountID, "B"); XCTAssertTrue(state.policyLatched)
+            XCTAssertEqual(try container.mainContext.fetch(FetchDescriptor<Meeting>()).first?.cloudAccountID, "A")
         }
     }
 
@@ -625,4 +669,19 @@ final class TranscriptSegment {
         self.sourceRaw = sourceRaw
     }
 }
+// Exact stored tombstone model from 9b86e70a; it must not acquire new client fields.
+@Model
+final class MeetingTombstone {
+    var id: UUID
+    var deletedAt: Date
+    /// The cloud revision this device last saw, sent as `base_revision`.
+    var cloudRevision: Int
+
+    init(id: UUID, deletedAt: Date = Date(), cloudRevision: Int) {
+        self.id = id
+        self.deletedAt = deletedAt
+        self.cloudRevision = cloudRevision
+    }
+}
+
 }

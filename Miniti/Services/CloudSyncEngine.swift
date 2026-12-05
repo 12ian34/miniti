@@ -54,6 +54,11 @@ protocol CloudSyncHost: AnyObject {
     var cloudUploadProtectedMeetingID: UUID? { get }
     func cloudProtectsIncoming(_ id: UUID) -> Bool
     var cloudAccountID: String? { get }
+    var cloudOwnershipActive: Bool { get }
+    var cloudOwnershipReady: Bool { get }
+    func cloudReconcileOwnershipIdentity()
+    func cloudAllows(_ meeting: Meeting) -> Bool
+    func cloudAllows(_ tombstone: MeetingTombstone) -> Bool
     func isMeetingDeleted(_ id: UUID) -> Bool
     /// Remove a meeting the cloud already deleted (or replaced): the app's delete bookkeeping
     /// without a tombstone, then `context.delete`. Called inside a `cloudCommit` block.
@@ -73,6 +78,11 @@ protocol CloudSyncHost: AnyObject {
 }
 
 extension CloudSyncHost {
+    var cloudOwnershipActive: Bool { false }
+    var cloudOwnershipReady: Bool { true }
+    func cloudReconcileOwnershipIdentity() {}
+    func cloudAllows(_ meeting: Meeting) -> Bool { true }
+    func cloudAllows(_ tombstone: MeetingTombstone) -> Bool { true }
     func cloudSyncFolders() async {}
     var cloudUploadProtectedMeetingID: UUID? { liveMeetingID }
     func cloudProtectsIncoming(_ id: UUID) -> Bool { id == liveMeetingID }
@@ -355,6 +365,7 @@ final class CloudSyncEngine: ObservableObject {
 
     private func effectivePause() -> CloudSyncPause? {
         if deviceRemoved { return .deviceRemoved }
+        if host?.cloudOwnershipReady == false { return .unavailable }
         return host?.cloudPauseReason
     }
 
@@ -400,12 +411,14 @@ final class CloudSyncEngine: ObservableObject {
     }
 
     /// Forget every cloud relationship on this device (sign out, move to another account,
-    /// account deleted). Local meetings stay; they upload to whatever account comes next.
+    /// account deleted). Legacy policy keeps device-following behavior; active policy
+    /// retains owner-scoped rows and tombstones after reconciling the observed identity.
     func resetBookkeeping() {
         invalidatePasses(reason: "reset")
         guard let host, let context = host.cloudModelContext else { return }
-        let meetings = host.cloudFetchMeetings(FetchDescriptor<Meeting>()) ?? []
-        let tombstones = host.cloudFetchTombstones() ?? []
+        host.cloudReconcileOwnershipIdentity()
+        let meetings = host.cloudOwnershipActive ? [] : (host.cloudFetchMeetings(FetchDescriptor<Meeting>()) ?? [])
+        let tombstones = host.cloudOwnershipActive ? [] : (host.cloudFetchTombstones() ?? [])
         _ = host.cloudCommit {
             for meeting in meetings {
                 meeting.cloudRevision = 0
@@ -491,6 +504,11 @@ final class CloudSyncEngine: ObservableObject {
 
     private func pass(reason: String, refreshStatus: Bool) async {
         guard let host, let transport, host.cloudModelContext != nil else { return }
+        host.cloudReconcileOwnershipIdentity()
+        guard host.cloudOwnershipReady else {
+            phase = .paused(.unavailable)
+            return
+        }
         if let reason = effectivePause() {
             phase = .paused(reason)
             return
@@ -717,8 +735,9 @@ final class CloudSyncEngine: ObservableObject {
         var folderIssues: [String] = []
         var rebasedBaselines: [(Meeting, String)] = []
         protectedMeetingCount = meetings.filter { !$0.syncExcluded && !host.isMeetingDeleted($0.id) && ($0.id == protected || $0.endTime == nil) }.count
-        pendingRemovalCount = tombstones.count
-        for meeting in meetings where meeting.endTime != nil && !meeting.syncExcluded && meeting.id != protected && !host.isMeetingDeleted(meeting.id) {
+        pendingRemovalCount = tombstones.filter { host.cloudAllows($0) }.count
+        for meeting in meetings where host.cloudAllows(meeting) && meeting.endTime != nil && !meeting.syncExcluded && meeting.id != protected && !host.isMeetingDeleted(meeting.id) {
+            if meeting.syncStateRaw == "skipped_owned_elsewhere" { skipped.insert(meeting.id); continue }
             let fingerprint = MeetingSyncDocument.fingerprint(of: meeting)
             if meeting.syncStateRaw == "pending_folder_refresh" {
                 pendingFolders.insert(meeting.id)
@@ -830,7 +849,10 @@ final class CloudSyncEngine: ObservableObject {
     }
 
     private func push(_ meeting: Meeting, id: UUID, host: CloudSyncHost, transport: CloudSyncTransport, retrying: Bool, context pass: PassContext) async throws {
-        guard !meeting.syncExcluded, id != host.cloudUploadProtectedMeetingID, meeting.endTime != nil else { return }
+        guard host.cloudAllows(meeting), !meeting.syncExcluded, id != host.cloudUploadProtectedMeetingID, meeting.endTime != nil else { return }
+        if host.cloudOwnershipActive, meeting.cloudAccountID == nil {
+            try save(host: host) { meeting.cloudAccountID = pass.accountID; meeting.cloudOwnershipInitialized = true }
+        }
         // Restore authorizes content, but cannot erase a folder this client never read.
         guard meeting.syncStateRaw != "pending_folder_refresh" else { return }
         let fingerprint = MeetingSyncDocument.fingerprint(of: meeting)
@@ -852,7 +874,7 @@ final class CloudSyncEngine: ObservableObject {
         if host.isMeetingDeleted(id) || meeting.modelContext == nil {
             // Deleted while the upload was in flight: the cloud now has a copy nobody wants.
             if case .ok(let revision) = result, let context = host.cloudModelContext {
-                try save(host: host) { context.insert(MeetingTombstone(id: id, cloudRevision: revision)) }
+                try save(host: host) { context.insert(MeetingTombstone(id: id, cloudRevision: revision, cloudAccountID: pass.accountID)) }
                 rerunRequested = true
             }
             return
@@ -865,7 +887,7 @@ final class CloudSyncEngine: ObservableObject {
             switch result {
             case .ok(let accepted): revision = accepted
             case .conflict(let state): revision = state.deleted ? nil : state.revision
-            case .tooLarge, .externalDuplicate: revision = nil
+            case .tooLarge, .externalDuplicate, .ownedElsewhere: revision = nil
             }
             if let revision {
                 try save(host: host) { self.retainExcludedMeeting(meeting, remoteRevision: revision, host: host) }
@@ -904,6 +926,10 @@ final class CloudSyncEngine: ObservableObject {
             skippedMeetingIDs.remove(id)
             DiagnosticTimeline.shared.record(.cloudUpload, fields: ["outcome": "success"])
             note(base == 0 ? .uploaded : .updated, meeting.title, base == 0 ? "uploaded" : "changes sent")
+        case .ownedElsewhere:
+            try save(host: host) { meeting.syncStateRaw = "skipped_owned_elsewhere"; meeting.localFingerprint = fingerprint }
+            skippedMeetingIDs.insert(id)
+            note(.skipped, meeting.title, "belongs to another account, kept on this device")
         case .tooLarge:
             try save(host: host) {
                 meeting.syncStateRaw = "skipped_too_large"
@@ -916,7 +942,7 @@ final class CloudSyncEngine: ObservableObject {
             // Same import on two devices: the cloud copy wins, this local duplicate goes.
             note(.deletedLocally, meeting.title, "same import already in the cloud, local copy replaced")
             try deleteLocal(meeting, host: host)
-            let pendingDeletes = Set((host.cloudFetchTombstones() ?? []).map(\.id))
+            let pendingDeletes = Set((host.cloudFetchTombstones() ?? []).filter { host.cloudAllows($0) }.map(\.id))
             if let context = host.cloudModelContext, let document = existing.document, let decoded = MeetingSyncDocument.decode(document),
                !host.isMeetingDeleted(existing.id), !pendingDeletes.contains(existing.id),
                localMeeting(id: existing.id, host: host) == nil {
@@ -1007,7 +1033,7 @@ final class CloudSyncEngine: ObservableObject {
 
     private func pushTombstones(host: CloudSyncHost, transport: CloudSyncTransport, context pass: PassContext) async throws {
         guard let context = host.cloudModelContext else { return }
-        let pending = (host.cloudFetchTombstones() ?? []).map { ($0.id, $0.cloudRevision, $0) }
+        let pending = (host.cloudFetchTombstones() ?? []).filter { host.cloudAllows($0) }.map { ($0.id, $0.cloudRevision, $0) }
         if !pending.isEmpty { DiagnosticTimeline.shared.record(.cloudRemoval, fields: ["outcome": "pending", "pending_removals": String(pending.count)]) }
         for (id, base, tombstone) in pending {
             guard stillAllowed else { return }
@@ -1075,7 +1101,7 @@ final class CloudSyncEngine: ObservableObject {
 
     private func apply(_ changes: [CloudChange], host: CloudSyncHost) throws {
         guard let context = host.cloudModelContext, !changes.isEmpty else { return }
-        let pendingDeletes = Set((host.cloudFetchTombstones() ?? []).map(\.id))
+        let pendingDeletes = Set((host.cloudFetchTombstones() ?? []).filter { host.cloudAllows($0) }.map(\.id))
         var inserted: [Meeting] = []
         var updated: [Meeting] = []
         var changed = false
@@ -1083,6 +1109,7 @@ final class CloudSyncEngine: ObservableObject {
         try save(host: host) {
             for change in changes where !host.cloudProtectsIncoming(change.id) && !host.isMeetingDeleted(change.id) {
                 let local = self.localMeeting(id: change.id, host: host)
+                if let local, !host.cloudAllows(local) { continue }
                 if let local, local.syncExcluded {
                     if !change.deleted { self.retainExcludedMeeting(local, remoteRevision: change.revision, host: host) }
                     continue
@@ -1159,7 +1186,7 @@ final class CloudSyncEngine: ObservableObject {
         }
         statusDirty = statusDirty || manifest.latestSeq > cursor
         note(.info, "Checked the cloud", "\(manifest.entries.filter { !$0.deleted }.count) meetings there")
-        let pendingDeletes = Set((host.cloudFetchTombstones() ?? []).map(\.id))
+        let pendingDeletes = Set((host.cloudFetchTombstones() ?? []).filter { host.cloudAllows($0) }.map(\.id))
         var byID: [UUID: Meeting] = [:]
         for meeting in host.cloudFetchMeetings(FetchDescriptor<Meeting>()) ?? [] { byID[meeting.id] = meeting }
         var toFetch: [UUID] = []
@@ -1168,13 +1195,14 @@ final class CloudSyncEngine: ObservableObject {
         let manifestIDs = Set(manifest.entries.map(\.id))
         // Absence also carries meaning: a purged cloud row must become eligible to
         // upload again once selection/final AI releases its inbound protection.
-        for (id, local) in byID where !manifestIDs.contains(id) && host.cloudProtectsIncoming(id) && local.cloudRevision > 0 {
+        for (id, local) in byID where host.cloudAllows(local) && !manifestIDs.contains(id) && host.cloudProtectsIncoming(id) && local.cloudRevision > 0 {
             deferredIncomingIDs.insert(id)
         }
         try save(host: host) {
             for entry in manifest.entries where !host.cloudProtectsIncoming(entry.id) && !host.isMeetingDeleted(entry.id) {
                 seen.insert(entry.id)
                 let local = byID[entry.id]
+                if let local, !host.cloudAllows(local) { continue }
                 if let local, local.syncExcluded {
                     if !entry.deleted { self.retainExcludedMeeting(local, remoteRevision: entry.revision, host: host) }
                     continue
@@ -1210,7 +1238,7 @@ final class CloudSyncEngine: ObservableObject {
                 }
             }
             // Meetings the cloud no longer lists are re-uploaded, never deleted.
-            for (id, local) in byID where !seen.contains(id) && !host.cloudProtectsIncoming(id) && (local.cloudRevision > 0 || local.syncStateRaw == "pending_folder_refresh") {
+            for (id, local) in byID where host.cloudAllows(local) && !seen.contains(id) && !host.cloudProtectsIncoming(id) && (local.cloudRevision > 0 || local.syncStateRaw == "pending_folder_refresh") {
                 local.cloudRevision = 0
                 local.syncFingerprint = nil
                 if local.syncStateRaw == "pending_folder_refresh" { local.syncStateRaw = nil }
@@ -1260,6 +1288,7 @@ final class CloudSyncEngine: ObservableObject {
                 for state in states where !state.deleted && !host.isMeetingDeleted(state.id) && !host.cloudProtectsIncoming(state.id) {
                     guard let document = state.document, let decoded = MeetingSyncDocument.decode(document) else { continue }
                     if let local = self.localMeeting(id: state.id, host: host) {
+                        guard host.cloudAllows(local) else { continue }
                         if local.syncExcluded {
                             self.retainExcludedMeeting(local, remoteRevision: state.revision, host: host)
                             continue
@@ -1310,7 +1339,7 @@ final class CloudSyncEngine: ObservableObject {
         if let pending = host.cloudFetchTombstones()?.first(where: { $0.id == meeting.id }) {
             if pending.cloudRevision < remoteRevision { pending.cloudRevision = remoteRevision }
         } else {
-            context.insert(MeetingTombstone(id: meeting.id, cloudRevision: remoteRevision))
+            context.insert(MeetingTombstone(id: meeting.id, cloudRevision: remoteRevision, cloudAccountID: meeting.cloudAccountID ?? host.cloudAccountID))
         }
         meeting.cloudRevision = 0
         meeting.syncFingerprint = nil
@@ -1325,6 +1354,7 @@ final class CloudSyncEngine: ObservableObject {
     }
 
     private func markSynced(_ meeting: Meeting, revision: Int) {
+        if host?.cloudOwnershipActive == true { meeting.cloudAccountID = host?.cloudAccountID; meeting.cloudOwnershipInitialized = true }
         let fingerprint = MeetingSyncDocument.fingerprint(of: meeting)
         meeting.cloudRevision = revision
         meeting.syncFingerprint = fingerprint

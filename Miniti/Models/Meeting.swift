@@ -127,6 +127,11 @@ final class Meeting {
     var syncedAt: Date?
     /// Server revision of the cloud copy this device last saw; 0 = never synced.
     var cloudRevision: Int = 0
+    /// Permitted Cloud account, independent of whether an upload ever happened.
+    var cloudAccountID: String?
+    var cloudOwnershipInitialized: Bool = false
+    /// Nil on legacy rows; never infer origin from cloudRevision.
+    var cloudOriginRaw: String?
     /// Fingerprint of the content the cloud copy holds (what was last pushed or pulled).
     var syncFingerprint: String?
     /// Fingerprint the engine last observed locally; a difference from `syncFingerprint`
@@ -173,6 +178,7 @@ final class Meeting {
         meddpiccCompetition: String? = nil
     ) {
         self.id = id
+        self.cloudOriginRaw = externalSource == nil || externalSource == "watch" ? "recorded_here" : nil
         self.title = title
         self.startTime = startTime
         self.endTime = endTime

@@ -10,9 +10,11 @@ final class MeetingTombstone {
     var id: UUID
     var deletedAt: Date
     /// The cloud revision this device last saw, sent as `base_revision`.
+    var cloudAccountID: String?
     var cloudRevision: Int
 
-    init(id: UUID, deletedAt: Date = Date(), cloudRevision: Int) {
+    init(id: UUID, deletedAt: Date = Date(), cloudRevision: Int, cloudAccountID: String? = nil) {
+        self.cloudAccountID = cloudAccountID
         self.id = id
         self.deletedAt = deletedAt
         self.cloudRevision = cloudRevision

@@ -71,6 +71,26 @@ final class MinitiAPIServiceTransportTests: XCTestCase {
         }
     }
 
+    func testMalformedManifestAndUnrelatedPaymentRefusalCannotInitializeProvenance() async throws {
+        for body in ["{}", #"{"entries":[{"id":"bad"}],"latest_seq":1}"#, #"{"entries":[],"latest_seq":-1}"#] {
+            StubURLProtocol.script = { _ in StubURLProtocol.json(200, body) }
+            do { _ = try await api.manifest(); XCTFail("malformed manifest must remain pending") }
+            catch let error as CloudSyncError { XCTAssertEqual(error, .server(code: "manifest_unreadable", status: 200)) }
+        }
+        StubURLProtocol.script = { _ in StubURLProtocol.json(402, #"{"error":"different_payment_problem"}"#) }
+        do { _ = try await api.manifest(); XCTFail("only pro_required is definitive no-cloud") }
+        catch let error as CloudSyncError { XCTAssertEqual(error, .server(code: "different_payment_problem", status: 402)) }
+        StubURLProtocol.script = { _ in StubURLProtocol.json(200, #"{"entries":[],"latest_seq":0}"#) }
+        let empty = try await api.manifest()
+        XCTAssertTrue(empty.entries.isEmpty)
+    }
+
+    func testOwnedElsewhereWireResultDoesNotBecomeARevisionConflict() async throws {
+        StubURLProtocol.script = { _ in StubURLProtocol.json(409, #"{"error":"owned_elsewhere"}"#) }
+        let result = try await api.putMeeting(id: UUID(), baseRevision: 0, document: Data("{}".utf8))
+        guard case .ownedElsewhere = result else { return XCTFail("must not retry as a document conflict") }
+    }
+
     // MARK: Happy path and auth headers
 
     func testUsageDecodesAndCarriesBearerAndIdentityHeaders() async throws {

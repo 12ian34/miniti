@@ -260,6 +260,8 @@
 		BE339AC274BC70AFCA3203AA /* MeetingFolderViews.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB11010B8D2E478543692170 /* MeetingFolderViews.swift */; };
 		D1C137BF33D0B75A81E2E258 /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = DBA60DE202C4E751DFC96A26 /* Foundation.framework */; };
 		DF63D87A8A8B470E8B9985D5 /* ManagedSessionJournalTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 404CEA61D4BA43EDA54B824B /* ManagedSessionJournalTests.swift */; };
+		46AE7BB54C9346559D960BD1 /* MeetingOwnership.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C20E7034CFB4D4DA7B616A4 /* MeetingOwnership.swift */; };
+		95C1F7CC6F314145845F548E /* MeetingOwnership.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C20E7034CFB4D4DA7B616A4 /* MeetingOwnership.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -487,6 +489,7 @@
 		CEFF43EB839377427876B322 /* MinitiMobileUITests.xctest */ = {isa = PBXFileReference; explicitFileType = wrapper.cfbundle; includeInIndex = 0; path = MinitiMobileUITests.xctest; sourceTree = BUILT_PRODUCTS_DIR; };
 		CFD0451F60FB779D2C049287 /* AccountJourneys.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AccountJourneys.swift; sourceTree = "<group>"; };
 		DBA60DE202C4E751DFC96A26 /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS26.0.sdk/System/Library/Frameworks/Foundation.framework; sourceTree = DEVELOPER_DIR; };
+		6C20E7034CFB4D4DA7B616A4 /* MeetingOwnership.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingOwnership.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -623,6 +626,7 @@
 				CC9797B767A692503713EF53 /* AppState+CloudSync.swift */,
 				DF00000100000000000000A0 /* DataFlowSummary.swift */,
 				CCAA041382F34C227825B8B5 /* MeetingTombstone.swift */,
+				6C20E7034CFB4D4DA7B616A4 /* MeetingOwnership.swift */,
 				D1000000000000000000000A /* AppState+Persistence.swift */,
 				A20000010000000000000008 /* Meeting.swift */,
 				D20000000000000000000090 /* MeetingSearchQuery.swift */,
@@ -1196,6 +1200,7 @@
 				CCEBC49F09AF285BAAF7040F /* MinitiAPIService+Cloud.swift in Sources */,
 				CCD2ECA0C709430BBE56BCCD /* MeetingSyncDocument.swift in Sources */,
 				CC6442F5F8BF70CB16089514 /* MeetingTombstone.swift in Sources */,
+				46AE7BB54C9346559D960BD1 /* MeetingOwnership.swift in Sources */,
 				D10000000000000000000023 /* TemplateSettingsViews.swift in Sources */,
 				D10000000000000000000020 /* CustomInsightTemplates.swift in Sources */,
 				D20000000000000000000011 /* OnDeviceDiarizationService.swift in Sources */,
@@ -1280,6 +1285,7 @@
 				CC045106FC0CF75582A1084A /* MinitiAPIService+Cloud.swift in Sources */,
 				CCA4D1DD67B6591D9E56B712 /* MeetingSyncDocument.swift in Sources */,
 				CC370E80975E0DE914450F09 /* MeetingTombstone.swift in Sources */,
+				95C1F7CC6F314145845F548E /* MeetingOwnership.swift in Sources */,
 				D10000000000000000000024 /* TemplateSettingsViews.swift in Sources */,
 				D10000000000000000000021 /* CustomInsightTemplates.swift in Sources */,
 				D20000000000000000000012 /* OnDeviceDiarizationService.swift in Sources */,

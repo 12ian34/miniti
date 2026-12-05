@@ -352,6 +352,7 @@ enum MeetingSyncDocument {
     /// A new local meeting from a cloud document.
     static func makeMeeting(_ decoded: Decoded, in context: ModelContext) -> Meeting {
         let meeting = Meeting(id: decoded.id, title: decoded.document["title"] as? String ?? "new", startTime: date(decoded.document["start_time"]) ?? Date())
+        meeting.cloudOriginRaw = "downloaded"
         context.insert(meeting)
         apply(decoded, to: meeting, in: context, replaceSegments: true)
         return meeting

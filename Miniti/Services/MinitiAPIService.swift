@@ -223,6 +223,10 @@ final class MinitiAPIService: @unchecked Sendable {
         /// the ownership this version knows; any other number needs a newer app
         /// (`AccountOwnership`).
         let accountOwns: Int?
+        let dataOwnershipPolicy: Int?
+        let meetingOwnership: DataOwnershipCapability?
+        let integrationOwnership: DataOwnershipCapability?
+        let ownershipStatusUnavailable: Bool
         /// New backend output-language and multilingual reporting contract; absent stays unavailable.
         let transcriptionLanguagePolicy: Int?
         /// Display-only explanation for a free Mac on an account with active App Store Pro.
@@ -230,6 +234,10 @@ final class MinitiAPIService: @unchecked Sendable {
 
         enum CodingKeys: String, CodingKey {
             case accountOwns = "account_owns"
+            case dataOwnershipPolicy = "data_ownership_policy"
+            case meetingOwnership = "meeting_ownership"
+            case integrationOwnership = "integration_ownership"
+            case ownershipStatusUnavailable = "ownership_status_unavailable"
             case transcriptionLanguagePolicy = "transcription_language_policy"
             case appStoreSubscriptionIOSOnly = "app_store_subscription_ios_only"
             case entitlementViaAccount = "entitlement_via_account"
@@ -295,6 +303,10 @@ final class MinitiAPIService: @unchecked Sendable {
             entitlementIsComp = source == "comp"
             compUntil = entitlementIsComp ? ((try? container.decodeIfPresent(Date.self, forKey: .compUntil)) ?? nil) : nil
             accountOwns = MinitiAPIService.decodeTolerantWholeNumber(container, .accountOwns)
+            dataOwnershipPolicy = MinitiAPIService.decodeTolerantWholeNumber(container, .dataOwnershipPolicy)
+            meetingOwnership = try? container.decodeIfPresent(DataOwnershipCapability.self, forKey: .meetingOwnership)
+            integrationOwnership = try? container.decodeIfPresent(DataOwnershipCapability.self, forKey: .integrationOwnership)
+            ownershipStatusUnavailable = (try? container.decode(Bool.self, forKey: .ownershipStatusUnavailable)) ?? false
             transcriptionLanguagePolicy = MinitiAPIService.decodeTolerantWholeNumber(container, .transcriptionLanguagePolicy)
             appStoreSubscriptionIOSOnly = (try? container.decode(Bool.self, forKey: .appStoreSubscriptionIOSOnly)) ?? false
         }

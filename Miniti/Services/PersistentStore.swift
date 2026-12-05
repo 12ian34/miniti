@@ -192,6 +192,7 @@ enum PersistentStore {
         Meeting.self,
         TranscriptSegment.self,
         MeetingTombstone.self,
+        MeetingOwnershipState.self,
     ])
 
     /// Default on-disk location SwiftData uses for the unnamed configuration.

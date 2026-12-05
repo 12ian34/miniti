@@ -70,6 +70,7 @@ enum CloudPutResult {
     case conflict(CloudMeetingState)
     case externalDuplicate(existing: CloudMeetingState)
     case tooLarge
+    case ownedElsewhere
 }
 
 enum CloudDeleteResult {
@@ -204,7 +205,7 @@ extension MinitiAPIService: CloudSyncTransport {
             return (http.statusCode, json)
         case 410 where code == "cursor_expired":
             throw CloudSyncError.cursorExpired
-        case 402:
+        case 402 where code == "pro_required":
             throw CloudSyncError.proRequired
         case 503 where code == "busy":
             let delay = Double(http.value(forHTTPHeaderField: "Retry-After") ?? "") ?? 2
@@ -231,11 +232,17 @@ extension MinitiAPIService: CloudSyncTransport {
 
     func manifest() async throws -> CloudManifest {
         let (_, json) = try await cloudCall(cloudRequest(path: "/sync/manifest"))
-        let entries = ((json["entries"] as? [[String: Any]]) ?? []).compactMap { e -> CloudManifestEntry? in
-            guard let id = (e["id"] as? String).flatMap(UUID.init(uuidString:)) else { return nil }
-            return CloudManifestEntry(id: id, revision: (e["revision"] as? NSNumber)?.intValue ?? 0, updatedAt: MeetingSyncDocument.date(e["updated_at"]), deleted: e["deleted"] as? Bool ?? false)
+        guard let raw = json["entries"] as? [[String: Any]], let seq = json["latest_seq"] as? Int, seq >= 0 else {
+            throw CloudSyncError.server(code: "manifest_unreadable", status: 200)
         }
-        return CloudManifest(entries: entries, latestSeq: (json["latest_seq"] as? NSNumber)?.intValue ?? 0)
+        let entries = try raw.map { e -> CloudManifestEntry in
+            guard let id = (e["id"] as? String).flatMap(UUID.init(uuidString:)),
+                  let revision = e["revision"] as? Int, revision >= 0, let deleted = e["deleted"] as? Bool else {
+                throw CloudSyncError.server(code: "manifest_unreadable", status: 200)
+            }
+            return CloudManifestEntry(id: id, revision: revision, updatedAt: MeetingSyncDocument.date(e["updated_at"]), deleted: deleted)
+        }
+        return CloudManifest(entries: entries, latestSeq: seq)
     }
 
     func changes(since: Int, limit: Int) async throws -> CloudChangesPage {
@@ -283,6 +290,7 @@ extension MinitiAPIService: CloudSyncTransport {
         case 413:
             return .tooLarge
         case 409:
+            if json["error"] as? String == "owned_elsewhere" { return .ownedElsewhere }
             if json["error"] as? String == "external_duplicate", let existing = CloudMeetingState(json: json, fallbackID: (json["existing_id"] as? String).flatMap(UUID.init(uuidString:))) {
                 return .externalDuplicate(existing: existing)
             }

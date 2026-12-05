@@ -996,3 +996,18 @@ final class AppStoreEntitlementSyncTests: XCTestCase {
     }
 }
 #endif
+
+
+extension AccountOwnershipTests {
+    func testDataPolicyActiveAndReadinessDecodeSeparatelyWithoutChangingSubscriptionPolicy() throws {
+        let usage = try Self.usage(["account_owns": 1, "data_ownership_policy": 1,
+            "meeting_ownership": ["revision": 1, "ready": false], "integration_ownership": ["revision": 1, "ready": true]])
+        XCTAssertEqual(usage.accountOwns, 1); XCTAssertEqual(usage.dataOwnershipPolicy, 1)
+        XCTAssertEqual(usage.meetingOwnership, DataOwnershipCapability(revision: 1, ready: false))
+        XCTAssertEqual(usage.integrationOwnership?.ready, true)
+        XCTAssertFalse(usage.ownershipStatusUnavailable)
+        let unavailable = try Self.usage(["ownership_status_unavailable": true])
+        XCTAssertTrue(unavailable.ownershipStatusUnavailable); XCTAssertNil(unavailable.meetingOwnership)
+        XCTAssertNil(try Self.usage([:]).dataOwnershipPolicy)
+    }
+}

@@ -92,6 +92,45 @@ import UIKit
 extension AppState: CloudSyncHost {
     // MARK: Host
 
+    func configureMeetingOwnership() {
+        guard let modelContext else { return }
+        meetingOwnership.configure(context: modelContext) { [weak self] mutate in self?.cloudCommit(mutate) ?? false }
+        _ = meetingOwnership.observe(account: clientAuthManager.status.accountID)
+        refreshMeetingOwnership()
+    }
+
+    func refreshMeetingOwnership() {
+        let account = clientAuthManager.status.accountID
+        let freshReady = usageInfo?.ownershipStatusUnavailable != true &&
+            ((usageInfo?.dataOwnershipPolicy != nil) ||
+             (usageInfo?.meetingOwnership?.revision == 1 && usageInfo?.meetingOwnership?.ready == true) ||
+             (usageInfo?.integrationOwnership?.revision == 1 && usageInfo?.integrationOwnership?.ready == true))
+        guard meetingOwnership.observe(account: account, latch: freshReady) else { return }
+        guard meetingOwnership.active, !meetingOwnership.ready(for: account), let account,
+              appMode == .managed, let service = minitiAPIService, !Self.isRunningUnderXCTest else { return }
+        meetingOwnershipRefreshTask?.cancel()
+        let credential = clientAuthManager.credentialGeneration
+        meetingOwnershipRefreshTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            _ = await meetingOwnership.initialize(account: account, stillAuthorized: {
+                self.clientAuthManager.status.accountID == account && self.clientAuthManager.credentialGeneration == credential
+            }) {
+                let result = try await service.manifest()
+                guard !Task.isCancelled, self.clientAuthManager.status.accountID == account,
+                      self.clientAuthManager.credentialGeneration == credential else { throw CloudSyncError.superseded }
+                return result
+            }
+            refreshCloudSyncState()
+        }
+    }
+
+    var cloudOwnershipActive: Bool { meetingOwnership.active }
+    var cloudOwnershipReady: Bool { usageInfo?.ownershipStatusUnavailable != true && meetingOwnership.ready(for: cloudAccountID) }
+    func cloudReconcileOwnershipIdentity() { _ = meetingOwnership.observe(account: clientAuthManager.status.accountID) }
+    func cloudAllows(_ meeting: Meeting) -> Bool { meetingOwnership.allows(meeting, account: cloudAccountID) }
+    func cloudAllows(_ tombstone: MeetingTombstone) -> Bool { meetingOwnership.allows(tombstone, account: cloudAccountID) }
+
+
     var cloudModelContext: ModelContext? { modelContext }
 
     var liveMeetingID: UUID? { currentMeeting?.id }
@@ -394,7 +433,7 @@ extension AppState: CloudSyncHost {
                 if let pending = self.cloudFetchTombstones()?.first(where: { $0.id == meeting.id }) {
                     pending.cloudRevision = max(pending.cloudRevision, meeting.cloudRevision)
                 } else {
-                    modelContext.insert(MeetingTombstone(id: meeting.id, cloudRevision: meeting.cloudRevision))
+                    modelContext.insert(MeetingTombstone(id: meeting.id, cloudRevision: meeting.cloudRevision, cloudAccountID: meeting.cloudAccountID ?? self.cloudAccountID))
                 }
                 meeting.cloudRevision = 0
                 meeting.syncFingerprint = nil
