@@ -7,6 +7,14 @@ description: Plan or deeply audit an upcoming software release across regression
 
 Produce one evidence-backed release plan that an implementing agent can follow, with a complete impact register and no false claims of runtime readiness. Preserve the user's selected scope and decisions. Read the repository's AGENTS.md and its planning/release runbooks; use the established roadmap, plan and evidence locations. Follow any project-specific release-planning runbook rather than creating a competing priority index.
 
+## First testable milestone
+
+Separate the first usable test artifact from completion of the selected release. Before implementation, name its contents, a realistic elapsed-time target/check-in, and which features work locally, need a backend deployment, or remain disabled. Interpret a request to keep work short as a reason to state that budget explicitly, not to silently reduce scope. At the checkpoint, report elapsed time, evidence and remaining work; revise sequencing rather than letting a local test build wait unnoticed behind independent rollout tooling.
+
+Keep work that cannot affect the first artifact off its critical path when dependencies permit. An earlier local candidate does not remove selected release work or authorize publication. Record candidate-test, public-release and backend-activation gates separately. Review plans for time to useful feedback as well as technical completeness.
+
+Use one concise progress table and one findings register. Link evidence once per coherent package; do not mirror per-commit progress into AGENTS.md or re-read historical reviews without a relevant unresolved finding. Keep AGENTS.md as an index to current status.
+
 ## Audit the actual change
 
 1. Establish the baseline: versions/platform availability, working-tree changes, original multi-stage plans, known waivers, prior reviews and explicitly selected scope. Keep published, submitted, implemented and merely planned states separate. Do not reset concurrent work or assume all clients share a release line.

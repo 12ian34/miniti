@@ -858,9 +858,13 @@ private struct HomeCalendarSidebarLayout<Content: View, CalendarContent: View>: 
                     if let dragStart { setWidth(dragStart - value.translation.width) }
                 }
                 .onEnded { _ in dragStart = nil; dividerFocused = false })
-            .onTapGesture(count: 2) { setWidth(MinitiDesignSystem.HomeSetup.calendarSidebarWidth) }
+            .onTapGesture(count: 2) {
+                setWidth(MinitiDesignSystem.HomeSetup.calendarSidebarWidth)
+                clearPointerFocus()
+            }
             .focusable()
             .focused($dividerFocused)
+            .simultaneousGesture(TapGesture().onEnded { clearPointerFocus() })
             .onKeyPress(.escape) { dividerFocused = false; return .handled }
             .accessibilityElement()
             .accessibilityLabel("Calendar width")
@@ -881,6 +885,12 @@ private struct HomeCalendarSidebarLayout<Content: View, CalendarContent: View>: 
                 Button("Reset calendar width") { setWidth(MinitiDesignSystem.HomeSetup.calendarSidebarWidth) }
             }
             .help("Drag to resize the calendar. Double-click to reset. Use left and right arrows when focused.")
+    }
+
+    private func clearPointerFocus() {
+        // AppKit assigns click focus after the tap callback. Clear it on the next turn,
+        // retaining normal Tab/VoiceOver focus and the independent drag recognizer.
+        DispatchQueue.main.async { dividerFocused = false }
     }
 
     private var sidebar: some View {

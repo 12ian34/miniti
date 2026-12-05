@@ -4,6 +4,8 @@ Fill in the actual values when dispatching. This is a review of an implementatio
 
 ```text
 Goal: [user-visible outcome and owning package]
+Milestone: [local test artifact, public release or backend activation; elapsed budget]
+Availability: [enabled features and inactive/deferred paths]
 Repository and skill: [absolute repository path], [absolute miniti-pstack/SKILL.md path]
 Source: [exact base and head SHA in each repo, or explicit named uncommitted snapshot]
 Allowed scope: [files, entry points and affected boundaries]
@@ -16,7 +18,8 @@ Review independently using miniti-pstack's local adaptations. Do not edit shared
 create commits, push, deploy, contact users or delegate further. Prefer safe reproducible
 failures through real entry points. Return each finding with trigger, harm, source,
 command/output when run, confidence, severity, new/inherited provenance and
-Blocker/Follow-up/Question. Keep credible unexecuted concerns explicitly unverified.
+Blocker/Follow-up/Question and the milestone it affects. Only concrete material harm
+to that milestone blocks it; queue other follow-ups. Keep credible unexecuted concerns explicitly unverified.
 Check whether claimed test results and artifacts support the actual acceptance criteria.
 Distinguish a passing helper test from exercising the production call path.
 For a recheck, inspect the named correction and affected boundaries; do not reopen the

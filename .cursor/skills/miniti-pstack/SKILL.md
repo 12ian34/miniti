@@ -9,10 +9,10 @@ This is miniti's project adapter for selected Lauren Tan pstack practices, pinne
 
 ## Start from the requested mode
 
-Read the root [AGENTS.md](../../../AGENTS.md), the relevant owning plan, and the [3.9.0 execution protocol and checkpoint](../../../docs/releases/3.9.0.md#implementation-hill-climb-with-claude). Keep that checkpoint current rather than creating a competing plan. Later releases use their own checklist.
+Read the root [AGENTS.md](../../../AGENTS.md), the relevant owning plan and the current release checkpoint. Update that checkpoint rather than creating a competing plan. The [3.9.0 protocol](../../../docs/releases/3.9.0.md#implementation-hill-climb-with-claude) is historical context; consult it only for a relevant unresolved rule.
 
 - **Plan or investigate:** inspect, explain or update planning only. Loading this skill does not start implementation. Keep unresolved product choices explicit.
-- **Implement:** after Ian starts the work, take the next dependency-ready slice through focused tests, local commit, Claude review and scoped correction/recheck. Preserve the selected scope and the unconfirmed split decision.
+- **Implement:** after Ian starts the work, take the next dependency-ready slice through focused checks and a coherent local commit; use independent review at the risk boundaries below. Preserve the selected scope and the unconfirmed split decision.
 - **Review:** review the named base/head and boundaries. Return findings and evidence; do not modify the shared implementation checkout.
 - **Measure:** use a bounded performance experiment only when the task has a real metric and target. Release completion is a set of acceptance gates, not a numeric optimization score.
 
@@ -30,6 +30,16 @@ Load only the source relevant to the current step, and apply the adaptations bel
 | Closure and resume | [Show me your work](references/upstream/show-me-your-work.txt) | Use the existing audit's implementation queue and release checkpoint. Record decision, reason, source/evidence, outcome and closure; link detailed logs. Claude checks evidence supports the claim as part of the same review, not a second audit process. Keep private transcript links and customer data out of tracked files. |
 | Two failed fixes sharing an assumption | [Attack the Premise](references/upstream/principle-attack-the-premise.txt) | Write the shared assumption and a discriminating probe before a third patch. Preserve failed evidence and explain any changed design. |
 | Performance claim | [Hillclimb](references/upstream/hillclimb.txt), [Benchmark checklist](references/upstream/benchmark-checklist.txt) | Reproduce a realistic workload, validate then freeze the harness, count errors and completed work, alternate repeated before/after runs, and retain only measured wins with green regression gates. Correctness outranks speed. Adapt system tools to macOS; do not assume Linux commands exist. |
+
+## Bound delivery and review work
+
+Before a multi-package implementation, state the first test artifact, enabled/disabled features, elapsed-time target and check-in. Preserve the selected release scope while keeping independent deployment-only work off that artifact's critical path. At the check-in, report elapsed time and the remaining concrete blocker; do not silently turn a local build into completion of every rollout task.
+
+Review recording, persistence, account/security and compatibility boundaries in coherent packages. Ordinary presentation corrections use an affected native interaction/visual check rather than automatically starting another delegate. Send one scoped review per boundary and recheck only unresolved material findings; never impose a round cap that would hide an unsafe candidate. Mark findings Blocker, Follow-up or Question and name which milestone they affect. A blocker needs a concrete unsafe, incorrect or unusable outcome for that milestone. Queue non-blocking deployment follow-ups rather than making them local-artifact prerequisites. Small corrections need no new broad review.
+
+Before review, exercise the production entry point affected by a stateful change, including the relevant normal lifecycle and failure boundary. Helper tests alone do not establish composition correctness. For UI changes, inspect the actual interaction as well as the screenshot; distinguish a click from a drag and keyboard focus from pointer focus. Reuse an existing component before inventing new presentation behavior.
+
+Run affected checks after changes and the required final suites at the candidate boundary. Repeat passing checks only for a changed dependency, new failure or unresolved concern. Update the checkpoint once per coherent package, link logs, and keep the audit to findings. AGENTS.md carries a short status pointer, not a running implementation transcript.
 
 ## Delegate reviews through T3
 

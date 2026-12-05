@@ -4046,14 +4046,23 @@ final class AccountJourneys: XCTestCase {
         let divider = app.descendants(matching: .any)["home.calendar.resize"].firstMatch
         XCTAssertTrue(divider.waitForExistence(timeout: 5), app.debugDescription)
         let calendarPane = app.scrollViews["home.calendar.sidebar"].firstMatch
+        divider.doubleClick()
         let before = calendarPane.frame.width
+        divider.click()
+        app.typeKey(.leftArrow, modifierFlags: [])
+        XCTAssertEqual(calendarPane.frame.width, before, accuracy: 1,
+                       "A stationary mouse click must not leave the divider keyboard-focused")
+        captureAppScreen("Calendar divider after stationary click")
         let origin = divider.coordinate(withNormalizedOffset: CGVector(dx: 0.5, dy: 0.5))
-        origin.click(forDuration: 0.1, thenDragTo: origin.withOffset(CGVector(dx: -60, dy: 0)))
-        XCTAssertGreaterThan(calendarPane.frame.width, before + 20)
+        origin.click(forDuration: 0.1, thenDragTo: origin.withOffset(CGVector(dx: 60, dy: 0)))
+        XCTAssertLessThan(calendarPane.frame.width, before - 20)
         let resized = calendarPane.frame.width
         captureAppScreen("Calendar resized beside shared stats")
         app.terminate(); launch("calendar")
         XCTAssertEqual(calendarPane.frame.width, resized, accuracy: 1)
+        divider.doubleClick()
+        XCTAssertEqual(calendarPane.frame.width, before, accuracy: 1,
+                       "Double-click must still reset the calendar width")
         #else
         XCTAssertEqual(app.buttons["home.calendar.toggle"].value as? String, "hidden")
         app.terminate(); launch("calendar")
