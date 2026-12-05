@@ -3199,6 +3199,29 @@ private final class FakeMeetingCopyTransport: MeetingCopyTransport, @unchecked S
 
 @MainActor
 final class MeetingAccountCopyTests: XCTestCase {
+    func testCleanupRetainsUnfinishedRecentAndExpiredCopyFences() async throws {
+        let host = try TestCloudHost()
+        let copies = MeetingAccountCopies(context: host.context) { host.cloudCommit($0) }
+        let now = Date()
+        let cutoff = now.addingTimeInterval(-30 * 86400)
+        for (grant, state, finished) in [
+            ("old", "cancelled", Optional(cutoff.addingTimeInterval(-1))),
+            ("boundary", "cancelled", Optional(cutoff)),
+            ("recent", "copied", Optional(now)),
+            ("unfinished", "unavailable", nil),
+            ("fence", "expired", Optional(cutoff.addingTimeInterval(-1)))
+        ] {
+            let copy = MeetingAccountCopy(sourceID: UUID(), sourceAccount: "A", grantID: grant, expiresAt: now)
+            copy.state = state
+            copy.finishedAt = finished
+            host.context.insert(copy)
+        }
+        try host.context.save()
+        try await copies.process(account: "B", credential: 1, transport: FakeMeetingCopyTransport(),
+                                 now: now, isCurrent: { true }, maySend: { _ in true })
+        XCTAssertEqual(Set(try copies.records().map(\.grantID)), ["boundary", "recent", "unfinished", "fence"])
+    }
+
     private func fixture() throws -> (TestCloudHost, MeetingAccountCopies, Meeting, FakeMeetingCopyTransport) {
         let host = try TestCloudHost()
         host.cloudAccountID = "B"

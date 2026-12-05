@@ -126,7 +126,7 @@ final class MeetingAccountCopies {
         guard !blocked else { throw CloudSyncError.unavailable }
         let cutoff = now.addingTimeInterval(-30 * 86400)
         let old = try context.fetch(FetchDescriptor<MeetingAccountCopy>(predicate: #Predicate {
-            $0.finishedAt != nil && $0.finishedAt! < cutoff && $0.state != "expired"
+            ($0.finishedAt ?? cutoff) < cutoff && $0.state != "expired"
         }))
         if !old.isEmpty { try save { for copy in old { self.context.delete(copy) } } }
         let pending = try context.fetch(FetchDescriptor<MeetingAccountCopy>(predicate: #Predicate { $0.state == "pending" }, sortBy: [SortDescriptor(\.expiresAt)]))
