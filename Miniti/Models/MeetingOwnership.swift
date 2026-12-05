@@ -132,3 +132,27 @@ final class MeetingOwnershipController {
         } catch { blocked = true; return false }
     }
 }
+
+/// Durable consent/item mapping, independent of the source row's lifetime.
+@Model
+final class MeetingAccountCopy {
+    var id: UUID = UUID()
+    var sourceID: UUID
+    var destinationID: UUID
+    var sourceAccount: String
+    var destinationAccount: String?
+    var grantID: String
+    var expiresAt: Date
+    var state: String = "pending"
+    var sentFingerprint: String?
+    var sentDocument: Data?
+    var folderJSON: String?
+
+    init(sourceID: UUID, sourceAccount: String, grantID: String, expiresAt: Date) {
+        self.sourceID = sourceID
+        self.destinationID = UUID()
+        self.sourceAccount = sourceAccount
+        self.grantID = grantID
+        self.expiresAt = expiresAt
+    }
+}

@@ -21,7 +21,7 @@ final class PersistencePolicyTests: XCTestCase {
 
     override func setUp() async throws {
         container = try ModelContainer(
-            for: Meeting.self, TranscriptSegment.self, MeetingTombstone.self, MeetingOwnershipState.self,
+            for: Meeting.self, TranscriptSegment.self, MeetingTombstone.self, MeetingOwnershipState.self, MeetingAccountCopy.self,
             configurations: ModelConfiguration(isStoredInMemoryOnly: true)
         )
         context = container.mainContext

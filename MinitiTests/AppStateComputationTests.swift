@@ -3328,7 +3328,7 @@ final class AppStateComputationTests: XCTestCase {
     @MainActor
     private static func makeInMemoryModelContainer() throws -> ModelContainer {
         let config = ModelConfiguration(isStoredInMemoryOnly: true)
-        return TestSupport.retain(try ModelContainer(for: Meeting.self, TranscriptSegment.self, MeetingTombstone.self, MeetingOwnershipState.self, configurations: config))
+        return TestSupport.retain(try ModelContainer(for: Meeting.self, TranscriptSegment.self, MeetingTombstone.self, MeetingOwnershipState.self, MeetingAccountCopy.self, configurations: config))
     }
 }
 

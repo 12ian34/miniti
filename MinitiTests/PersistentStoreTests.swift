@@ -292,6 +292,53 @@ final class PersistentStoreTests: XCTestCase {
         }
     }
 
+    @MainActor
+    func testPendingCopyReopensAndReidentifiesOnceAfterLostAcknowledgement() throws {
+        let originalID = UUID(), destinationID = UUID(), folderID = UUID()
+        try autoreleasepool {
+            let container = try ModelContainer(for: PersistentStore.schema, configurations: ModelConfiguration(url: storeURL))
+            let context = container.mainContext
+            context.autosaveEnabled = false
+            let row = Meeting(id: originalID, title: "Saved original", endTime: Date())
+            row.cloudAccountID = "A"; row.folderID = folderID
+            row.automaticCompletionOwner = "A"; row.automaticCompletionExportedAt = Date()
+            row.notes = "Keep notes"; context.insert(row)
+            let copies = MeetingAccountCopies(context: context) { mutate in mutate(); do { try context.save(); return true } catch { return false } }
+            try copies.prepare(ids: [originalID], source: "A", grant: .init(id: "grant", expiresAt: Date().addingTimeInterval(604800)))
+            try copies.bind(grant: "grant", destination: "B")
+            let pending = try XCTUnwrap(copies.records().first)
+            pending.destinationID = destinationID
+            var document = MeetingSyncDocument.encode(row, segments: [])
+            document["id"] = destinationID.uuidString.lowercased()
+            document["folder_id"] = NSNull(); document["folder_manual"] = NSNull()
+            pending.sentDocument = try JSONSerialization.data(withJSONObject: document)
+            pending.sentFingerprint = MeetingSyncDocument.fingerprint(of: row)
+            try context.save() // crash boundary: request persisted, response not applied
+        }
+        try autoreleasepool {
+            let container = try ModelContainer(for: PersistentStore.schema, configurations: ModelConfiguration(url: storeURL))
+            let context = container.mainContext
+            let copies = MeetingAccountCopies(context: context) { mutate in mutate(); do { try context.save(); return true } catch { return false } }
+            let pending = try XCTUnwrap(copies.records().first)
+            XCTAssertEqual(pending.destinationID, destinationID)
+            let doc = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(pending.sentDocument)) as? [String: Any])
+            let answer = CloudMeetingState(id: destinationID, revision: 3, deleted: false, updatedAt: nil, document: doc)
+            XCTAssertTrue(try copies.reconcile(answer, account: "B"))
+            XCTAssertFalse(try copies.reconcile(answer, account: "B"))
+        }
+        try autoreleasepool {
+            let container = try ModelContainer(for: PersistentStore.schema, configurations: ModelConfiguration(url: storeURL))
+            let rows = try container.mainContext.fetch(FetchDescriptor<Meeting>())
+            XCTAssertEqual(rows.count, 1)
+            let row = try XCTUnwrap(rows.first)
+            XCTAssertEqual(row.id, destinationID); XCTAssertEqual(row.cloudAccountID, "B")
+            XCTAssertEqual(row.notes, "Keep notes"); XCTAssertEqual(row.folderID, folderID); XCTAssertEqual(row.folderLocalOnly, true)
+            XCTAssertEqual(row.automaticCompletionOwner, "A"); XCTAssertNotNil(row.automaticCompletionExportedAt)
+            XCTAssertEqual(try container.mainContext.fetch(FetchDescriptor<MeetingAccountCopy>()).first?.state, "copied")
+            XCTAssertTrue(try container.mainContext.fetch(FetchDescriptor<MeetingTombstone>()).isEmpty)
+        }
+    }
+
     func testGarbageFileFailsAndIsLeftByteForByteIntact() throws {
         var garbage = Data(count: 4096)
         for i in 0..<garbage.count { garbage[i] = UInt8((i * 31 + 7) & 0xFF) }

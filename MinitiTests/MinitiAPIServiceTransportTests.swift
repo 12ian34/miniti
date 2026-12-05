@@ -85,6 +85,52 @@ final class MinitiAPIServiceTransportTests: XCTestCase {
         XCTAssertTrue(empty.entries.isEmpty)
     }
 
+    func testMeetingCopyWireUsesProofOwnerAndReturnsAuthoritativeReplayState() async throws {
+        let source = UUID(), destination = UUID()
+        StubURLProtocol.script = { _ in StubURLProtocol.json(201, #"{"grant_id":"xgr_test","expires_at":"2099-01-01T00:00:00Z"}"#) }
+        let grant = try await api.mintMeetingExport(ids: [source], account: "acct_test", credential: auth.credentialGeneration)
+        XCTAssertEqual(grant.id, "xgr_test")
+        let mint = try XCTUnwrap(StubURLProtocol.lastRequest)
+        XCTAssertNotNil(mint.value(forHTTPHeaderField: "X-Request-Proof"))
+        let minted = try XCTUnwrap(JSONSerialization.jsonObject(with: TestSupport.bodyData(of: mint)) as? [String: Any])
+        XCTAssertEqual(minted["meeting_ids"] as? [String], [source.uuidString.lowercased()])
+        let doc: [String: Any] = ["schema_version": 1, "id": destination.uuidString.lowercased(), "title": "Edited on destination", "start_time": "2026-12-04T10:00:00Z", "end_time": "2026-12-04T11:00:00Z", "updated_at": "2026-12-04T11:00:00Z", "segments": []]
+        let response = try JSONSerialization.data(withJSONObject: ["id": destination.uuidString.lowercased(), "server_revision": 7, "copied": true, "document": doc])
+        StubURLProtocol.script = nil
+        StubURLProtocol.handler = { _ in (200, response) }
+        let result = try await api.copyMeeting(destinationID: destination, sourceID: source, sourceAccount: "A", grant: grant.id,
+            document: JSONSerialization.data(withJSONObject: doc), account: "acct_test", credential: auth.credentialGeneration)
+        guard case .copied(let state) = result else { return XCTFail("expected copied state") }
+        XCTAssertEqual(state.id, destination); XCTAssertEqual(state.revision, 7)
+        XCTAssertEqual(state.document?["title"] as? String, "Edited on destination")
+        let request = try XCTUnwrap(StubURLProtocol.lastRequest)
+        XCTAssertNotNil(request.value(forHTTPHeaderField: "X-Request-Proof"))
+        let sent = try XCTUnwrap(JSONSerialization.jsonObject(with: TestSupport.bodyData(of: request)) as? [String: Any])
+        XCTAssertEqual(sent["copied_from"] as? [String: String], ["account": "A", "id": source.uuidString.lowercased(), "grant": grant.id])
+        XCTAssertEqual(sent["base_revision"] as? Int, 0)
+        let before = StubURLProtocol.requests.count
+        do {
+            _ = try await api.mintMeetingExport(ids: [source], account: "wrong", credential: auth.credentialGeneration)
+            XCTFail("a replaced owner must not mint")
+        } catch {}
+        XCTAssertEqual(StubURLProtocol.requests.count, before)
+    }
+
+    func testCopyDuplicateAndMalformedSuccessAreDistinct() async throws {
+        let source = UUID(), destination = UUID(), existing = UUID()
+        let doc: [String: Any] = ["schema_version": 1, "id": existing.uuidString.lowercased(), "title": "Existing import", "start_time": "2026-12-04T10:00:00Z", "end_time": "2026-12-04T11:00:00Z", "updated_at": "2026-12-04T11:00:00Z", "segments": []]
+        let response = try JSONSerialization.data(withJSONObject: ["error": "external_duplicate", "existing_id": existing.uuidString.lowercased(), "server_revision": 3, "document": doc])
+        StubURLProtocol.handler = { _ in (409, response) }
+        let result = try await api.copyMeeting(destinationID: destination, sourceID: source, sourceAccount: "A", grant: "grant", document: Data("{}".utf8), account: "acct_test", credential: auth.credentialGeneration)
+        guard case .alreadyPresent(let state) = result else { return XCTFail("expected existing import") }
+        XCTAssertEqual(state.id, existing); XCTAssertEqual(state.revision, 3)
+        StubURLProtocol.script = { _ in StubURLProtocol.json(200, #"{"copied":true,"revision":1}"#) }
+        do {
+            _ = try await api.copyMeeting(destinationID: destination, sourceID: source, sourceAccount: "A", grant: "grant", document: Data("{}".utf8), account: "acct_test", credential: auth.credentialGeneration)
+            XCTFail("malformed success must retain the pending mapping")
+        } catch let error as CloudSyncError { XCTAssertEqual(error, .server(code: "copy_unreadable", status: 200)) }
+    }
+
     func testOwnedElsewhereWireResultDoesNotBecomeARevisionConflict() async throws {
         StubURLProtocol.script = { _ in StubURLProtocol.json(409, #"{"error":"owned_elsewhere"}"#) }
         let result = try await api.putMeeting(id: UUID(), baseRevision: 0, document: Data("{}".utf8))

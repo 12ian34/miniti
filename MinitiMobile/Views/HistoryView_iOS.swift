@@ -134,6 +134,10 @@ struct HistoryView_iOS: View {
             }
         }
         .preferredColorScheme(.dark)
+        .onReceive(NotificationCenter.default.publisher(for: .minitiMeetingReidentified)) { event in
+            guard let old = event.userInfo?["old"] as? UUID, let new = event.userInfo?["new"] as? UUID else { return }
+            detailPath = detailPath.map { $0 == old ? new : $0 }
+        }
     }
     
     // MARK: - Empty State

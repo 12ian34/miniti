@@ -239,10 +239,21 @@ final class TestCloudHost: CloudSyncHost {
     var fetchFails = false
     var commitFails = false
     var cloudAccountID: String? = "acct_test"
+    var copies: MeetingAccountCopies?
+    var copyTransport: MeetingCopyTransport?
     var ownership: MeetingOwnershipController?
     var cloudOwnershipActive: Bool { ownership?.active ?? false }
-    var cloudOwnershipReady: Bool { ownership?.ready(for: cloudAccountID) ?? true }
-    func cloudReconcileOwnershipIdentity() { _ = ownership?.observe(account: cloudAccountID) }
+    var cloudOwnershipReady: Bool { copies?.blocked != true && (ownership?.ready(for: cloudAccountID) ?? true) }
+    func cloudReconcileOwnershipIdentity() { copies?.retryCommit(); _ = ownership?.observe(account: cloudAccountID) }
+    func cloudProcessAccountCopies() async throws {
+        guard let copies, let copyTransport, let account = cloudAccountID else { return }
+        try await copies.process(account: account, credential: 1, transport: copyTransport,
+            isCurrent: { self.cloudAccountID == account }, maySend: { _ in true })
+    }
+    func cloudReconcileAccountCopy(_ state: CloudMeetingState) throws -> Bool {
+        guard let copies, let account = cloudAccountID else { return false }
+        return try copies.reconcile(state, account: account)
+    }
     func cloudAllows(_ meeting: Meeting) -> Bool { ownership?.allows(meeting, account: cloudAccountID) ?? true }
     func cloudAllows(_ tombstone: MeetingTombstone) -> Bool { ownership?.allows(tombstone, account: cloudAccountID) ?? true }
     var deleted: Set<UUID> = []
@@ -3111,5 +3122,219 @@ final class MeetingOwnershipTests: XCTestCase {
         XCTAssertEqual(meeting.cloudAccountID, "A"); XCTAssertEqual(meeting.cloudRevision, 8)
         XCTAssertEqual(tombstone.cloudAccountID, "A"); XCTAssertNotNil(tombstone.modelContext)
         XCTAssertTrue(transport.calls.allSatisfy { !$0.hasPrefix("put") && !$0.hasPrefix("delete") })
+    }
+}
+
+
+private final class FakeMeetingCopyTransport: MeetingCopyTransport, @unchecked Sendable {
+    let gate = CallGate()
+    var calls: [UUID] = []
+    var documents: [Data] = []
+    var result: MeetingCopyResult?
+    var failure: CloudSyncError?
+    var onRequest: (() -> Void)?
+    func mintMeetingExport(ids: [UUID], account: String, credential: Int) async throws -> MeetingExportGrant {
+        .init(id: "grant", expiresAt: Date().addingTimeInterval(604800))
+    }
+    func copyMeeting(destinationID: UUID, sourceID: UUID, sourceAccount: String, grant: String,
+                     document: Data, account: String, credential: Int) async throws -> MeetingCopyResult {
+        calls.append(destinationID); documents.append(document)
+        onRequest?()
+        await gate.wait("copy")
+        if let failure { throw failure }
+        if let result { return result }
+        return .copied(.init(id: destinationID, revision: 1, deleted: false, updatedAt: Date(),
+            document: try JSONSerialization.jsonObject(with: document) as? [String: Any]))
+    }
+}
+
+@MainActor
+final class MeetingAccountCopyTests: XCTestCase {
+    private func fixture() throws -> (TestCloudHost, MeetingAccountCopies, Meeting, FakeMeetingCopyTransport) {
+        let host = try TestCloudHost()
+        host.cloudAccountID = "B"
+        let copies = MeetingAccountCopies(context: host.context) { [weak host] in host?.cloudCommit($0) ?? false }
+        host.copies = copies
+        let row = Meeting(title: "Synthetic copy", endTime: Date())
+        row.cloudAccountID = "A"
+        row.notes = "Keep these notes"
+        row.automaticCompletionOwner = "A"
+        row.automaticCompletionExportedAt = Date()
+        row.segments = [TranscriptSegment(text: "hello", speaker: 0, timestamp: 0, isFinal: true)]
+        host.context.insert(row); try host.context.save()
+        try copies.prepare(ids: [row.id], source: "A", grant: .init(id: "grant", expiresAt: Date().addingTimeInterval(604800)))
+        try copies.bind(grant: "grant", destination: "B")
+        return (host, copies, row, FakeMeetingCopyTransport())
+    }
+
+    private func run(_ copies: MeetingAccountCopies, _ transport: FakeMeetingCopyTransport, account: String = "B",
+                     isCurrent: () -> Bool = { true }) async throws {
+        try await copies.process(account: account, credential: 1, transport: transport, isCurrent: isCurrent, maySend: { _ in true })
+    }
+
+    func testCopyReidentifiesOneObjectPreservingContentAndSourceReceipts() async throws {
+        let (host, copies, row, transport) = try fixture()
+        let oldID = row.id, segmentID = row.segments[0].id
+        var remaps: [(UUID, UUID)] = []
+        copies.didReidentify = { remaps.append(($0, $1)) }
+        let app = AppState()
+        let heldAI = app.beginSavedAIRequest(row, scope: "copy-test")
+        XCTAssertTrue(app.savedAIRequestIsCurrent(heldAI, meeting: row))
+        let expected = try XCTUnwrap(copies.records().first?.destinationID)
+        try await run(copies, transport)
+        XCTAssertEqual(host.allMeetings().count, 1)
+        XCTAssertTrue(host.meeting(expected) === row)
+        XCTAssertNil(host.meeting(oldID)); XCTAssertEqual(row.cloudAccountID, "B")
+        XCTAssertEqual(row.notes, "Keep these notes"); XCTAssertEqual(row.segments[0].id, segmentID)
+        XCTAssertFalse(app.savedAIRequestIsCurrent(heldAI, meeting: row))
+        XCTAssertEqual(remaps.count, 1); XCTAssertEqual(remaps.first?.0, oldID); XCTAssertEqual(remaps.first?.1, expected)
+        #if !IOS_TEST_TARGET
+        var navigation = MainNavigationHistory(current: .meeting(oldID))
+        navigation.visit(.history)
+        navigation.reidentifyMeeting(oldID, as: expected)
+        XCTAssertEqual(navigation.goBack(), .meeting(expected))
+        #endif
+        XCTAssertEqual(row.automaticCompletionOwner, "A"); XCTAssertNotNil(row.automaticCompletionExportedAt)
+        XCTAssertTrue(host.cloudFetchTombstones()?.isEmpty == true, "a copy must never delete A's cloud row")
+        XCTAssertEqual(try copies.records().first?.state, "copied")
+        try await run(copies, transport)
+        XCTAssertEqual(transport.calls.count, 1)
+    }
+
+    func testLostResponseRetriesExactDocumentAndPreservesLaterLocalEdits() async throws {
+        let (host, copies, row, transport) = try fixture()
+        transport.failure = .offline
+        try await run(copies, transport)
+        let first = try XCTUnwrap(transport.documents.first)
+        XCTAssertEqual(row.cloudAccountID, "A")
+        row.notes = "Edited after the request"; try host.context.save()
+        transport.failure = nil
+        try await run(copies, transport)
+        XCTAssertEqual(transport.documents, [first, first])
+        XCTAssertEqual(transport.calls[0], transport.calls[1])
+        XCTAssertEqual(row.notes, "Edited after the request")
+        XCTAssertNil(row.syncFingerprint, "the retained local edit still needs ordinary destination sync")
+        XCTAssertEqual(host.allMeetings().count, 1)
+    }
+
+    func testHeldCopyCannotApplyAfterAnotherAccountTakesOver() async throws {
+        let (host, copies, row, transport) = try fixture()
+        let original = row.id
+        transport.gate.holdNames = ["copy"]
+        let task = Task { try await self.run(copies, transport, isCurrent: { host.cloudAccountID == "B" }) }
+        try await TestSupport.waitUntil { transport.gate.held == 1 }
+        host.cloudAccountID = "C"
+        transport.gate.release()
+        do { try await task.value; XCTFail("expected superseded") } catch { XCTAssertEqual(error as? CloudSyncError, .superseded) }
+        XCTAssertEqual(row.id, original); XCTAssertEqual(row.cloudAccountID, "A")
+        try await run(copies, transport, account: "C")
+        XCTAssertEqual(transport.calls.count, 1)
+    }
+
+    func testLocalOnlyChoiceDuringDispatchRemovesAcceptedDestinationCopy() async throws {
+        let (host, copies, row, transport) = try fixture()
+        let destination = try XCTUnwrap(copies.records().first?.destinationID)
+        transport.onRequest = { row.syncExcluded = true; row.notes = "Private local edit"; try? host.context.save() }
+        try await run(copies, transport)
+        XCTAssertEqual(row.id, destination); XCTAssertTrue(row.syncExcluded)
+        XCTAssertEqual(row.notes, "Private local edit"); XCTAssertEqual(row.cloudRevision, 0)
+        let tombstone = try XCTUnwrap(host.cloudFetchTombstones()?.first)
+        XCTAssertEqual(tombstone.id, destination); XCTAssertEqual(tombstone.cloudAccountID, "B")
+    }
+
+    func testDeletedSourceDuringCopyCreatesOnlyDestinationTombstone() async throws {
+        let (host, copies, row, transport) = try fixture()
+        let destination = try XCTUnwrap(copies.records().first?.destinationID)
+        transport.onRequest = { host.context.delete(row); try? host.context.save() }
+        try await run(copies, transport)
+        XCTAssertTrue(host.allMeetings().isEmpty)
+        let tombstone = try XCTUnwrap(host.cloudFetchTombstones()?.first)
+        XCTAssertEqual(tombstone.id, destination); XCTAssertEqual(tombstone.cloudAccountID, "B")
+    }
+
+    func testCopyResponseLostThenPullReconcilesWithoutSecondHistoryRow() async throws {
+        for reconcile in [false, true] {
+            let (host, copies, row, transport) = try fixture()
+            let engine = CloudSyncEngine(), cloud = FakeCloudTransport()
+            engine.host = host; engine.transport = cloud
+            cloud.seq = 1 // a retained watermark after a previously purged row
+            engine.defaults = UserDefaults(suiteName: "copy-\(UUID())")!
+            let ownership = MeetingOwnershipController()
+            host.ownership = ownership
+            ownership.configure(context: host.context) { host.cloudCommit($0) }
+            _ = ownership.observe(account: "B", latch: true)
+            _ = await ownership.initialize(account: "B") { CloudManifest(entries: [], latestSeq: 0) }
+            await engine.sync(reason: "manual")
+            transport.failure = .offline
+            try await run(copies, transport)
+            let doc = try XCTUnwrap(try JSONSerialization.jsonObject(with: XCTUnwrap(transport.documents.first)) as? [String: Any])
+            let id = cloud.seed(doc, updatedAt: Date())
+            if reconcile { engine.resetBookkeepingCursorOnly() }
+            await engine.sync(reason: "manual")
+            XCTAssertEqual(host.allMeetings().count, 1)
+            XCTAssertTrue(host.meeting(id) === row)
+            XCTAssertEqual(row.cloudAccountID, "B")
+            XCTAssertEqual(try copies.records().first?.state, "copied")
+        }
+    }
+
+    func testImportDuplicateAndExpiryKeepLocalOriginalAndDoNotRetry() async throws {
+        let (host, copies, row, transport) = try fixture()
+        let original = row.id
+        transport.result = .alreadyPresent(.init(id: UUID(), revision: 4, deleted: false, updatedAt: nil, document: nil))
+        try await run(copies, transport)
+        try await run(copies, transport)
+        XCTAssertEqual(transport.calls.count, 1); XCTAssertEqual(row.id, original); XCTAssertEqual(row.cloudAccountID, "A")
+        XCTAssertEqual(host.allMeetings().count, 1); XCTAssertEqual(try copies.records().first?.state, "already_present")
+        let (other, pending, local, fake) = try fixture()
+        let copy = try XCTUnwrap(pending.records().first)
+        copy.expiresAt = .distantPast; try other.context.save()
+        try await run(pending, fake)
+        XCTAssertTrue(fake.calls.isEmpty); XCTAssertEqual(copy.state, "expired"); XCTAssertEqual(local.cloudAccountID, "A")
+    }
+
+    func testDestinationIDCollisionChoosesDurableNewIDAndPrivateRowsStayLocal() async throws {
+        let (host, copies, row, transport) = try fixture()
+        let original = try XCTUnwrap(copies.records().first?.destinationID)
+        transport.result = .destinationIDTaken
+        try await run(copies, transport)
+        let replacement = try XCTUnwrap(copies.records().first?.destinationID)
+        XCTAssertNotEqual(replacement, original); XCTAssertNotEqual(replacement, row.id)
+        row.syncExcluded = true; try host.context.save()
+        try await run(copies, transport)
+        XCTAssertEqual(transport.calls, [original])
+        row.syncExcluded = false; try host.context.save(); transport.result = nil
+        try await run(copies, transport)
+        XCTAssertEqual(row.id, replacement); XCTAssertEqual(transport.calls, [original, replacement])
+    }
+
+    func testExcludedItemsDoNotConsumeTheDispatchBudget() async throws {
+        let (host, copies, active, transport) = try fixture()
+        var excludedIDs: Set<UUID> = []
+        for i in 0..<30 {
+            let row = Meeting(title: "Private \(i)", endTime: Date())
+            row.syncExcluded = true; row.cloudAccountID = "A"
+            host.context.insert(row); excludedIDs.insert(row.id)
+        }
+        try host.context.save()
+        try copies.prepare(ids: excludedIDs, source: "A", grant: .init(id: "private-grant", expiresAt: Date().addingTimeInterval(3600)))
+        try copies.bind(grant: "private-grant", destination: "B")
+        try await run(copies, transport)
+        XCTAssertEqual(transport.calls.count, 1)
+        XCTAssertEqual(active.cloudAccountID, "B")
+        XCTAssertEqual(try copies.records().filter { $0.state == "pending" }.count, 30)
+    }
+
+    func testFailedAcknowledgementSaveBlocksUntilDurableRetry() async throws {
+        let (host, copies, row, transport) = try fixture()
+        transport.onRequest = { host.commitFails = true }
+        do { try await run(copies, transport); XCTFail("expected local save failure") } catch {}
+        XCTAssertTrue(copies.blocked)
+        host.commitFails = false
+        copies.retryCommit()
+        XCTAssertFalse(copies.blocked)
+        XCTAssertEqual(row.cloudAccountID, "B")
+        try await run(copies, transport)
+        XCTAssertEqual(transport.calls.count, 1)
     }
 }

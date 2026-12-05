@@ -51,6 +51,10 @@ struct MainTabView: View {
             .onChange(of: appState.currentMeeting?.id) { _, _ in
                 coachingOverviewStore.refreshIfNeeded(meetings: meetings)
             }
+            .onReceive(NotificationCenter.default.publisher(for: .minitiMeetingReidentified)) { event in
+                guard let old = event.userInfo?["old"] as? UUID, let new = event.userInfo?["new"] as? UUID else { return }
+                coachingPath = coachingPath.map { $0 == old ? new : $0 }
+            }
             .onReceive(NotificationCenter.default.publisher(for: .minitiMeetingsImported)) { _ in
                 coachingOverviewStore.refreshIfNeeded(meetings: meetings)
             }

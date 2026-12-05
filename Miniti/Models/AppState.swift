@@ -1208,6 +1208,7 @@ final class AppState: ObservableObject {
     
     // MARK: - Managed Mode State
     let meetingOwnership = MeetingOwnershipController()
+    var meetingAccountCopies: MeetingAccountCopies?
     var meetingOwnershipRefreshTask: Task<Void, Never>?
     var meetingOwnershipRefreshIdentity: MeetingOwnershipRequestIdentity?
     /// Injected only by isolated AppState tests; the real test host never calls the network.

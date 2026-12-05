@@ -192,7 +192,7 @@ enum TestSupport {
     /// The in-memory SwiftData container every persistence-adjacent test used to build by hand.
     static func makeInMemoryContainer() throws -> ModelContainer {
         retain(try ModelContainer(
-            for: Meeting.self, TranscriptSegment.self, MeetingTombstone.self, MeetingOwnershipState.self,
+            for: Meeting.self, TranscriptSegment.self, MeetingTombstone.self, MeetingOwnershipState.self, MeetingAccountCopy.self,
             configurations: ModelConfiguration(isStoredInMemoryOnly: true)
         ))
     }

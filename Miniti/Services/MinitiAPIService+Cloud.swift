@@ -73,6 +73,25 @@ enum CloudPutResult {
     case ownedElsewhere
 }
 
+struct MeetingExportGrant {
+    let id: String
+    let expiresAt: Date
+}
+
+enum MeetingCopyResult {
+    case copied(CloudMeetingState)
+    case alreadyPresent(CloudMeetingState)
+    case destinationIDTaken
+    case noLongerAvailable
+    case tooLarge
+}
+
+protocol MeetingCopyTransport: Sendable {
+    func mintMeetingExport(ids: [UUID], account: String, credential: Int) async throws -> MeetingExportGrant
+    func copyMeeting(destinationID: UUID, sourceID: UUID, sourceAccount: String, grant: String,
+                     document: Data, account: String, credential: Int) async throws -> MeetingCopyResult
+}
+
 enum CloudDeleteResult {
     case ok(revision: Int)
     case conflict(CloudMeetingState)
@@ -409,5 +428,39 @@ extension MinitiAPIService: CloudSyncTransport {
 
     func revokeConnectedApp(id: String) async throws {
         _ = try await cloudCall(cloudRequest(path: "/account/connected/\(id)", method: "DELETE", body: Data("{}".utf8)))
+    }
+}
+
+
+extension MinitiAPIService: MeetingCopyTransport {
+    func mintMeetingExport(ids: [UUID], account: String, credential: Int) async throws -> MeetingExportGrant {
+        let body = try JSONSerialization.data(withJSONObject: ["meeting_ids": ids.map { $0.uuidString.lowercased() }])
+        let (status, json) = try await cloudCall(cloudRequest(path: "/sync/export-grant", method: "POST", body: body), expectedOwner: (account, credential))
+        guard status == 201, let id = json["grant_id"] as? String, !id.isEmpty,
+              let expires = MeetingSyncDocument.date(json["expires_at"]) else {
+            throw CloudSyncError.server(code: json["error"] as? String ?? "grant_unreadable", status: status)
+        }
+        return MeetingExportGrant(id: id, expiresAt: expires)
+    }
+
+    func copyMeeting(destinationID: UUID, sourceID: UUID, sourceAccount: String, grant: String,
+                     document: Data, account: String, credential: Int) async throws -> MeetingCopyResult {
+        let parsed = try JSONSerialization.jsonObject(with: document)
+        let body = try JSONSerialization.data(withJSONObject: [
+            "base_revision": 0, "document": parsed,
+            "copied_from": ["account": sourceAccount, "id": sourceID.uuidString.lowercased(), "grant": grant]
+        ])
+        let (status, json) = try await cloudCall(cloudRequest(path: "/sync/meetings/\(destinationID.uuidString.lowercased())", method: "PUT", body: body), expectedOwner: (account, credential))
+        let code = json["error"] as? String ?? ""
+        if status == 409, code == "owned_elsewhere" { return .destinationIDTaken }
+        if code == "copy_no_longer_available" { return .noLongerAvailable }
+        if status == 413 { return .tooLarge }
+        let fallback = (json["existing_id"] as? String).flatMap(UUID.init(uuidString:))
+        if let state = CloudMeetingState(json: json, fallbackID: fallback), state.revision > 0, !state.deleted,
+           let doc = state.document, let decoded = MeetingSyncDocument.decode(doc), decoded.id == state.id {
+            if (200..<300).contains(status), json["copied"] as? Bool == true { return .copied(state) }
+            if status == 409, code == "external_duplicate" { return .alreadyPresent(state) }
+        }
+        throw CloudSyncError.server(code: code.isEmpty ? "copy_unreadable" : code, status: status)
     }
 }

@@ -57,6 +57,8 @@ protocol CloudSyncHost: AnyObject {
     var cloudOwnershipActive: Bool { get }
     var cloudOwnershipReady: Bool { get }
     func cloudReconcileOwnershipIdentity()
+    func cloudProcessAccountCopies() async throws
+    func cloudReconcileAccountCopy(_ state: CloudMeetingState) throws -> Bool
     func cloudAllows(_ meeting: Meeting) -> Bool
     func cloudAllows(_ tombstone: MeetingTombstone) -> Bool
     func isMeetingDeleted(_ id: UUID) -> Bool
@@ -81,6 +83,8 @@ extension CloudSyncHost {
     var cloudOwnershipActive: Bool { false }
     var cloudOwnershipReady: Bool { true }
     func cloudReconcileOwnershipIdentity() {}
+    func cloudProcessAccountCopies() async throws {}
+    func cloudReconcileAccountCopy(_ state: CloudMeetingState) throws -> Bool { false }
     func cloudAllows(_ meeting: Meeting) -> Bool { true }
     func cloudAllows(_ tombstone: MeetingTombstone) -> Bool { true }
     func cloudSyncFolders() async {}
@@ -521,6 +525,8 @@ final class CloudSyncEngine: ObservableObject {
         if reason == "manual" { folderRefreshRetries = [:] }
         if explicitPass { DiagnosticTimeline.shared.record(.cloudStarted, fields: ["attempt_id": diagnosticID]) }
         do {
+            try await host.cloudProcessAccountCopies()
+            try check(context)
             // Stamp local edits before anything compares timestamps with the cloud. The poll
             // skips the scan when nothing committed since the last one.
             let shouldScan = folderRefreshRetries.values.contains { $0.nextAttempt <= now() } || pendingScan || reason != "poll" || pollsSinceScan + 1 >= Self.fullScanEveryPolls || cursor == 0 || needsReconcile
@@ -1098,13 +1104,18 @@ final class CloudSyncEngine: ObservableObject {
 
     private func apply(_ changes: [CloudChange], host: CloudSyncHost) throws {
         guard let context = host.cloudModelContext, !changes.isEmpty else { return }
+        var resolvedCopies: Set<UUID> = []
+        for change in changes {
+            let state = CloudMeetingState(id: change.id, revision: change.revision, deleted: change.deleted, updatedAt: change.updatedAt, document: change.document)
+            if try host.cloudReconcileAccountCopy(state) { resolvedCopies.insert(change.id) }
+        }
         let pendingDeletes = Set((host.cloudFetchTombstones() ?? []).filter { host.cloudAllows($0) }.map(\.id))
         var inserted: [Meeting] = []
         var updated: [Meeting] = []
         var changed = false
         for change in changes { rememberProtectedIncoming(id: change.id, revision: change.revision, deleted: change.deleted, host: host) }
         try save(host: host) {
-            for change in changes where !host.cloudProtectsIncoming(change.id) && !host.isMeetingDeleted(change.id) {
+            for change in changes where !resolvedCopies.contains(change.id) && !host.cloudProtectsIncoming(change.id) && !host.isMeetingDeleted(change.id) {
                 let local = self.localMeeting(id: change.id, host: host)
                 if let local, !host.cloudAllows(local) { continue }
                 if let local, local.syncExcluded {
@@ -1280,9 +1291,13 @@ final class CloudSyncEngine: ObservableObject {
                     folderRefreshRetries.removeValue(forKey: id)
                 } else { deferFolderRefresh(id) }
             }
+            var resolvedCopies: Set<UUID> = []
+            for state in states {
+                if try host.cloudReconcileAccountCopy(state) { resolvedCopies.insert(state.id) }
+            }
             for state in states { rememberProtectedIncoming(id: state.id, revision: state.revision, deleted: state.deleted, host: host) }
             try save(host: host) {
-                for state in states where !state.deleted && !host.isMeetingDeleted(state.id) && !host.cloudProtectsIncoming(state.id) {
+                for state in states where !resolvedCopies.contains(state.id) && !state.deleted && !host.isMeetingDeleted(state.id) && !host.cloudProtectsIncoming(state.id) {
                     guard let document = state.document, let decoded = MeetingSyncDocument.decode(document) else { continue }
                     if let local = self.localMeeting(id: state.id, host: host) {
                         guard host.cloudAllows(local) else { continue }

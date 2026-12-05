@@ -60,6 +60,13 @@ struct MainNavigationHistory: Equatable {
         return destination
     }
 
+    mutating func reidentifyMeeting(_ old: UUID, as new: UUID) {
+        let replace: (MainNavigationDestination) -> MainNavigationDestination = { $0 == .meeting(old) ? .meeting(new) : $0 }
+        current = replace(current)
+        backStack = backStack.map(replace)
+        forwardStack = forwardStack.map(replace)
+    }
+
     mutating func retainMeetings(_ availableMeetingIDs: Set<UUID>) {
         backStack.removeAll { $0.referencesMissingMeeting(in: availableMeetingIDs) }
         forwardStack.removeAll { $0.referencesMissingMeeting(in: availableMeetingIDs) }
@@ -520,6 +527,12 @@ struct MainWindow: View {
             if appState.appMode == .managed {
                 Task { await appState.refreshUsage() }
             }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: .minitiMeetingReidentified)) { event in
+            guard let old = event.userInfo?["old"] as? UUID, let new = event.userInfo?["new"] as? UUID else { return }
+            navigationHistory.reidentifyMeeting(old, as: new)
+            if selectedMeetingID == old { selectedMeetingID = new }
+            if historyOriginMeetingID == old { historyOriginMeetingID = new }
         }
         .onReceive(NotificationCenter.default.publisher(for: .minitiMeetingsImported)) { _ in
             // Settings-window imports (Granola CSV) insert meetings without any of the

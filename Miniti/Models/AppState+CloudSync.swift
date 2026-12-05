@@ -94,6 +94,18 @@ extension AppState: CloudSyncHost {
 
     func configureMeetingOwnership() {
         guard let modelContext else { return }
+        if meetingAccountCopies?.context !== modelContext {
+            let copies = MeetingAccountCopies(context: modelContext) { [weak self] mutate in self?.cloudCommit(mutate) ?? false }
+            copies.didReidentify = { [weak self] old, new in
+                if self?.pendingOpenSavedMeetingID == old { self?.pendingOpenSavedMeetingID = new }
+                NotificationCenter.default.post(name: .minitiMeetingReidentified, object: nil, userInfo: ["old": old, "new": new])
+            }
+            copies.didChange = { [weak self] in
+                self?.objectWillChange.send()
+                NotificationCenter.default.post(name: .minitiMeetingsImported, object: nil)
+            }
+            meetingAccountCopies = copies
+        }
         meetingOwnership.configure(context: modelContext) { [weak self] mutate in self?.cloudCommit(mutate) ?? false }
         _ = meetingOwnership.observe(account: clientAuthManager.status.accountID)
         refreshMeetingOwnership()
@@ -140,8 +152,34 @@ extension AppState: CloudSyncHost {
 
     var cloudOwnershipActive: Bool { meetingOwnership.active }
     // A failed capability read blocks changed-account transitions, not already scoped sync.
-    var cloudOwnershipReady: Bool { meetingOwnership.ready(for: cloudAccountID) }
-    func cloudReconcileOwnershipIdentity() { refreshMeetingOwnership() }
+    var cloudOwnershipReady: Bool { meetingAccountCopies?.blocked != true && meetingOwnership.ready(for: cloudAccountID) }
+    func cloudReconcileOwnershipIdentity() {
+        meetingAccountCopies?.retryCommit()
+        refreshMeetingOwnership()
+    }
+
+    func cloudProcessAccountCopies() async throws {
+        guard cloudOwnershipActive, cloudOwnershipReady, cloudPauseReason == nil,
+              let account = cloudAccountID, let service = minitiAPIService, let copies = meetingAccountCopies else { return }
+        let credential = clientAuthManager.credentialGeneration
+        try await copies.process(account: account, credential: credential, transport: service, isCurrent: {
+            self.cloudOwnershipReady && self.cloudPauseReason == nil && self.clientAuthManager.status.accountID == account &&
+                self.clientAuthManager.credentialGeneration == credential
+        }, maySend: { $0.id != self.cloudUploadProtectedMeetingID && !self.finalizingInsightMeetingIDs.contains($0.id) && !self.isMeetingDeleted($0.id) }, preserveFolder: preserveCopiedFolder)
+    }
+
+    func cloudReconcileAccountCopy(_ state: CloudMeetingState) throws -> Bool {
+        guard cloudOwnershipActive, cloudOwnershipReady, let account = cloudAccountID, let copies = meetingAccountCopies else { return false }
+        return try copies.reconcile(state, account: account, preserveFolder: preserveCopiedFolder)
+    }
+
+    private func preserveCopiedFolder(_ copy: MeetingAccountCopy, _ meeting: Meeting) -> Bool {
+        guard let id = meeting.folderID else { return true }
+        if meetingFolders.folder(id) != nil { return true }
+        guard let json = copy.folderJSON, var folder = try? JSONDecoder().decode(MeetingFolder.self, from: Data(json.utf8)), folder.id == id else { return false }
+        folder.localOnly = true
+        return meetingFolders.edit(folder)
+    }
 
     func cloudAllows(_ meeting: Meeting) -> Bool { meetingOwnership.allows(meeting, account: cloudAccountID) }
     func cloudAllows(_ tombstone: MeetingTombstone) -> Bool { meetingOwnership.allows(tombstone, account: cloudAccountID) }
