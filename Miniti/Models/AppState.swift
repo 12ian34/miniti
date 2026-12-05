@@ -1223,7 +1223,7 @@ final class AppState: ObservableObject {
             refreshMeetingOwnership()
             reconcileIntegrationIdentity()
             if accountConnectionsEnabled, !Self.isRunningUnderXCTest, !ScreenshotMode.isActive {
-                Task { for provider in AccountIntegrationProvider.allCases { await refreshAccountConnections(provider) } }
+                Task { for provider in AccountIntegrationProvider.allCases { await refreshAccountConnections(provider, refreshCalendar: false, refreshCalendarIfChanged: true) } }
             }
             refreshCloudSyncState()
             #if os(iOS)
@@ -2198,8 +2198,8 @@ final class AppState: ObservableObject {
     private var smartMeetingPromptRecordingID: UUID?
     private var pendingAssociationApp: ActiveCallApplication?
     private var pendingAssociationEvent: MinitiAPIService.CalendarEvent?
-    private var calendarRefreshTimer: Timer?
-    private var autoStartCheckTimer: Timer?
+    private(set) var calendarRefreshTimer: Timer?
+    private(set) var autoStartCheckTimer: Timer?
     /// Bounded retry for a launch-time (or wake-time) calendar status check that could not
     /// reach the backend. A thrown check is "unknown", never "disconnected": after a reboot
     /// the app often starts before the network does, and treating that as signed-out left
@@ -11575,6 +11575,8 @@ final class AppState: ObservableObject {
         catch {
             if case MinitiAPIService.ServiceError.apiError(let code, _, _) = error, code == "connection_required" {
                 applyGoogleCalendarDisconnectedState()
+            } else if case MinitiAPIService.ServiceError.notEnrolled = error, appMode != .managed {
+                return
             } else { scheduleCalendarStatusRetry() }
             return
         }
@@ -11593,6 +11595,8 @@ final class AppState: ObservableObject {
             hasResolvedCalendarConnection = true
             isGoogleCalendarConnected = true
             googleCalendarEmail = status?.email
+            if calendarRefreshTimer == nil { startCalendarRefreshTimer() }
+            if autoStartCheckTimer == nil { startAutoStartMonitoring() }
             await fetchUpcomingEvents()
         case .disconnected:
             // The backend answered: this device really has no Google connection.
@@ -11638,7 +11642,7 @@ final class AppState: ObservableObject {
         return attempt <= ladder.count ? ladder[attempt - 1] : 300
     }
 
-    private func scheduleCalendarStatusRetry() {
+    func scheduleCalendarStatusRetry() {
         guard googleCalendarEnabled, !ScreenshotMode.isActive else { return }
         calendarStatusRetryTask?.cancel()
         calendarStatusRetryAttempt += 1
@@ -12332,6 +12336,8 @@ final class AppState: ObservableObject {
             switch service {
             case .apiError(_, _, let status) where status >= 500 || status == 429:
                 return .retry(reason: "connection service temporarily unavailable")
+            case .apiError("connection_required", _, _):
+                return .reject(reason: "choose the original connection or send manually")
             case .apiError(let code, _, _) where code.hasPrefix("connection_"):
                 return .reject(reason: "connection changed; check the CRM before sending again")
             case .networkError, .rateLimited, .serverError, .invalidResponse:
@@ -12367,6 +12373,9 @@ final class AppState: ObservableObject {
     private func sendCRM(_ kind: DeliveryOutbox.Kind, item: DeliveryOutbox.Item) async -> DeliveryOutbox.Outcome {
         let meetingID = item.meetingID
         let provider: AccountIntegrationProvider = kind == .attio ? .attio : .twenty
+        if clientAuthManager.status.accountID == nil, case .unreadable = clientAuthManager.credentialState {
+            return .retry(reason: "account credentials temporarily unavailable")
+        }
         if accountConnectionsEnabled && item.integration == nil { return .reject(reason: "connection needs review; send manually") }
         if let destination = item.integration, destination.accountID != clientAuthManager.status.accountID {
             return .reject(reason: "account changed; send manually")

@@ -612,6 +612,26 @@ final class AccountIntegrationStateTests: XCTestCase {
         XCTAssertEqual(app.deliveryOutbox.item(id: id)?.integration?.connectionID, "x")
     }
 
+    func testUnreadableCredentialLaunchPreservesNotesIdentityAndPendingCRM() async throws {
+        app.applyAccountConnections(list("x", revision: 1), provider: .google)
+        let event = try event()
+        app.updatePrepNotes("Keep during keychain lock", for: event)
+        let session = TestSupport.stubbedSession()
+        app.clientAuthManager = ClientAuthManager(store: LockedIntegrationCredentialStore(),
+            baseURL: "https://api.test/api", session: session, deviceIDProvider: { "550e8400-e29b-41d4-a716-446655440000" })
+        app.reconcileIntegrationIdentity()
+        XCTAssertEqual(app.prepNotes(for: event), "Keep during keychain lock")
+        XCTAssertEqual(app.integrationAccountID, "acct_test")
+        XCTAssertEqual(IntegrationSelectionSnapshot.load(.google)?.selectedID, "x")
+        let id = UUID()
+        XCTAssertTrue(app.deliveryOutbox.stageCRM(.attio, meetingID: UUID(), id: id,
+            integration: .init(accountID: "acct_test", connectionID: "x")))
+        XCTAssertTrue(app.deliveryOutbox.releaseCRM(id: id))
+        await app.deliveryOutbox.processDue()
+        XCTAssertEqual(app.deliveryOutbox.item(id: id)?.state, .pending)
+        XCTAssertEqual(app.deliveryOutbox.item(id: id)?.attempts, 1)
+    }
+
     func testUnavailableFirstCalendarListIsUnknownAndRetries() async throws {
         app.googleCalendarEnabled = true
         app.hasResolvedCalendarConnection = false
@@ -688,6 +708,7 @@ final class AccountIntegrationStateTests: XCTestCase {
 
     func testFailedSelectionThenRefreshRestoresCalendarAndNotes() async throws {
         app.googleCalendarEnabled = true
+        app.autoStartFromCalendar = true
         app.applyAccountConnections(list("x", revision: 1), provider: .google)
         let event = try event()
         app.updatePrepNotes("Keep until a real change", for: event)
@@ -702,6 +723,12 @@ final class AccountIntegrationStateTests: XCTestCase {
         await app.refreshAccountConnections(.google)
         XCTAssertTrue(app.isGoogleCalendarConnected)
         XCTAssertEqual(app.prepNotes(for: event), "Keep until a real change")
+        XCTAssertTrue(app.calendarRefreshTimer?.isValid == true)
+        XCTAssertTrue(app.autoStartCheckTimer?.isValid == true)
+        let refresh = app.calendarRefreshTimer, monitor = app.autoStartCheckTimer
+        await app.refreshGoogleCalendarStatus(checkConnections: false)
+        XCTAssertTrue(app.calendarRefreshTimer === refresh, "ordinary status reads keep the current timer")
+        XCTAssertTrue(app.autoStartCheckTimer === monitor)
     }
 
     func testAccountFalseAndRoutingMarkersNeverAuthorizeDispatch() throws {
@@ -785,4 +812,11 @@ final class AccountIntegrationStateTests: XCTestCase {
         XCTAssertThrowsError(try app.integrationScope(.google))
         XCTAssertNil(app.integrationDestination(.google))
     }
+}
+
+private final class LockedIntegrationCredentialStore: ClientAuthCredentialStore, @unchecked Sendable {
+    var lastLoadDiagnostic: ClientAuthStoreDiagnostic? { .unreadable(status: -25308) }
+    func load() -> ClientAuthCredentials? { nil }
+    func save(_ credentials: ClientAuthCredentials) -> Bool { false }
+    func clear() {}
 }

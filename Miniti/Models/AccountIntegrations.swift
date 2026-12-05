@@ -117,6 +117,7 @@ extension AppState {
     func reconcileIntegrationIdentity() {
         if accountConnectionsEnabled { UserDefaults.standard.set(true, forKey: "integrations.accountOwnershipObserved") }
         let owner = clientAuthManager.status.accountID
+        if owner == nil, case .unreadable = clientAuthManager.credentialState { return }
         let generation = clientAuthManager.credentialGeneration
         guard integrationAccountID != owner || (integrationCredentialGeneration != nil && integrationCredentialGeneration != generation) else {
             integrationCredentialGeneration = generation
@@ -146,7 +147,7 @@ extension AppState {
         let state = accountConnectionStates[provider]
         let selected = state?.list?.selectedConnectionID
         if requiresAccount {
-            guard let list = state?.list, list.accountOwned, state?.loading != true else {
+            guard let list = state?.list, list.accountOwned else {
                 throw MinitiAPIService.ServiceError.apiError(code: "connection_state_unavailable", message: "Connection information is not available yet. Try again shortly.", status: 503)
             }
             guard let selected, destination == nil || destination == IntegrationDestination(accountID: account, connectionID: selected) else {
@@ -178,7 +179,7 @@ extension AppState {
 
     @discardableResult
     func refreshAccountConnections(_ provider: AccountIntegrationProvider, requireAccountOwned: Bool = false,
-                                   refreshCalendar: Bool = true) async -> Bool {
+                                   refreshCalendar: Bool = true, refreshCalendarIfChanged: Bool = false) async -> Bool {
         guard accountConnectionsEnabled || requireAccountOwned, let service = minitiAPIService else { return false }
         reconcileIntegrationIdentity()
         let account = clientAuthManager.status.accountID, generation = clientAuthManager.credentialGeneration, epoch = integrationEpoch(provider)
@@ -186,8 +187,10 @@ extension AppState {
         do {
             let list = try await service.accountConnections(provider)
             guard account == clientAuthManager.status.accountID, generation == clientAuthManager.credentialGeneration, integrationEpochs[provider] == epoch else { return false }
+            let priorEpoch = integrationEpoch(provider)
             guard applyAccountConnections(list, provider: provider) else { return false }
-            if refreshCalendar, provider == .google, googleCalendarEnabled {
+            if provider == .google, googleCalendarEnabled,
+               refreshCalendar || (refreshCalendarIfChanged && integrationEpoch(provider) != priorEpoch) {
                 await refreshGoogleCalendarStatus(checkConnections: false)
             }
             return true
@@ -195,6 +198,7 @@ extension AppState {
             guard account == clientAuthManager.status.accountID, generation == clientAuthManager.credentialGeneration, integrationEpochs[provider] == epoch else { return false }
             accountConnectionStates[provider, default: .init()].loading = false
             accountConnectionStates[provider, default: .init()].error = "Could not check \(provider.title). Try again."
+            if provider == .google { scheduleCalendarStatusRetry() }
             return false
         }
     }
@@ -256,6 +260,7 @@ extension AppState {
             accountConnectionStates[provider, default: .init()].error = notice == nil
                 ? "Could not confirm the change to \(provider.title). Refresh its connections and try again."
                 : "Disconnected. Could not refresh the remaining connections. Try Refresh."
+            if provider == .google { scheduleCalendarStatusRetry() }
         }
     }
     func connectAccountIntegration(_ provider: AccountIntegrationProvider) async {
