@@ -1217,6 +1217,7 @@ final class AppState: ObservableObject {
     var integrationEpochs: [AccountIntegrationProvider: UUID] = [:]
     var integrationAccountID: String? = UserDefaults.standard.string(forKey: "integrations.cacheAccountID")
     var integrationCredentialGeneration: Int?
+    var integrationCompletionWaiting = false
     @Published var usageInfo: MinitiAPIService.UsageInfo? {
         didSet {
             refreshMeetingOwnership()
@@ -7946,6 +7947,13 @@ final class AppState: ObservableObject {
         }
         var saved = true
         if !Self.externalAttendeeDomains(of: meeting).isEmpty {
+            if accountConnectionsEnabled, appMode == .managed {
+                for (provider, enabled) in [(AccountIntegrationProvider.attio, autoAttioSync), (.twenty, autoTwentySync)]
+                where enabled && integrationDestination(provider) == nil && accountConnectionStates[provider]?.list == nil {
+                    integrationCompletionWaiting = true
+                    return // The managed owner marker keeps this pending work bound to its account.
+                }
+            }
             if autoAttioSync { saved = deliveryOutbox.stageCRM(.attio, meetingID: meeting.id, id: attioID, integration: accountConnectionsEnabled ? integrationDestination(.attio) : nil) && saved }
             if autoTwentySync { saved = deliveryOutbox.stageCRM(.twenty, meetingID: meeting.id, id: twentyID, integration: accountConnectionsEnabled ? integrationDestination(.twenty) : nil) && saved }
         }
@@ -11547,7 +11555,7 @@ final class AppState: ObservableObject {
         persistCalendarPrepNotes()
     }
     
-    func refreshGoogleCalendarStatus() async {
+    func refreshGoogleCalendarStatus(checkConnections: Bool = true) async {
         guard !ScreenshotMode.isActive else { return }
         guard googleCalendarEnabled, let minitiAPIService else {
             applyGoogleCalendarDisconnectedState()
@@ -11561,10 +11569,15 @@ final class AppState: ObservableObject {
             scheduleCalendarStatusRetry()
             return
         }
-        if accountConnectionsEnabled { await refreshAccountConnections(.google) }
+        if accountConnectionsEnabled, checkConnections { await refreshAccountConnections(.google, refreshCalendar: false) }
         let scope: IntegrationRequestScope
         do { scope = try integrationScope(.google) }
-        catch { applyGoogleCalendarDisconnectedState(); return }
+        catch {
+            if case MinitiAPIService.ServiceError.apiError(let code, _, _) = error, code == "connection_required" {
+                applyGoogleCalendarDisconnectedState()
+            } else { scheduleCalendarStatusRetry() }
+            return
+        }
         let deviceId = DeviceIdentifier.getOrCreateDeviceId()
         let result: Result<MinitiAPIService.GoogleStatusResponse, any Error>
         do {
@@ -11715,9 +11728,9 @@ final class AppState: ObservableObject {
             guard scope.isCurrent() else { return }
             DebugLogger.shared.log(.app, "Google Calendar events fetch failed: \(error)")
             if case MinitiAPIService.ServiceError.apiError(let code, _, _) = error,
-               ["connection_changed", "connection_required", "connection_reconnect", "google_not_connected"].contains(code) { clearAccountCalendarCache() }
-            if case MinitiAPIService.ServiceError.serverError(let msg) = error, msg.contains("google_not_connected") {
-                applyGoogleCalendarDisconnectedState()
+               ["connection_changed", "connection_required", "connection_reconnect", "google_not_connected"].contains(code) {
+                if accountConnectionsEnabled { clearAccountCalendarCache() }
+                else { applyGoogleCalendarDisconnectedState() }
             }
         }
     }
@@ -12239,14 +12252,16 @@ final class AppState: ObservableObject {
         applyGoogleCalendarDisconnectedState()
     }
 
-    func clearAccountCalendarCache() {
+    func clearAccountCalendarCache(clearPreparation: Bool = false) {
         applyGoogleCalendarDisconnectedState()
         fetchedCalendarEvents = []
         associatingCalendarMetadata = true
         selectedCalendarEvent = nil
         associatingCalendarMetadata = false
-        calendarPrepNotes = [:]
-        UserDefaults.standard.removeObject(forKey: Self.calendarPrepNotesDefaultsKey)
+        if clearPreparation {
+            calendarPrepNotes = [:]
+            UserDefaults.standard.removeObject(forKey: Self.calendarPrepNotesDefaultsKey)
+        }
         pendingReminderJoinEventID = nil
         cancelAutoStartCountdown()
     }
@@ -12309,8 +12324,11 @@ final class AppState: ObservableObject {
 
     /// Map an API error to an outbox outcome: transport and server trouble retry, anything
     /// the backend refuses for good does not.
-    nonisolated static func deliveryOutcome(for error: Error) -> DeliveryOutbox.Outcome {
+    nonisolated static func deliveryOutcome(for error: Error, providerWriteStarted: Bool = false) -> DeliveryOutbox.Outcome {
         if let service = error as? MinitiAPIService.ServiceError {
+            if providerWriteStarted, case .apiError(let code, _, _) = service, code.hasPrefix("connection_") {
+                return .reject(reason: "send outcome unknown; check the CRM before sending again")
+            }
             switch service {
             case .apiError(_, _, let status) where status >= 500 || status == 429:
                 return .retry(reason: "connection service temporarily unavailable")
@@ -12350,9 +12368,16 @@ final class AppState: ObservableObject {
         let meetingID = item.meetingID
         let provider: AccountIntegrationProvider = kind == .attio ? .attio : .twenty
         if accountConnectionsEnabled && item.integration == nil { return .reject(reason: "connection needs review; send manually") }
+        if let destination = item.integration, destination.accountID != clientAuthManager.status.accountID {
+            return .reject(reason: "account changed; send manually")
+        }
+        if accountConnectionsEnabled || item.integration != nil,
+           accountConnectionStates[provider]?.list == nil || accountConnectionStates[provider]?.loading == true {
+            await refreshAccountConnections(provider, requireAccountOwned: true)
+        }
         let scope: IntegrationRequestScope
         do { scope = try integrationScope(provider, destination: item.integration) }
-        catch { return .reject(reason: "account or connection changed; send manually") }
+        catch { return Self.deliveryOutcome(for: error) }
         return await IntegrationRequestScope.$current.withValue(scope) { await sendCRMToCapturedConnection(kind, meetingID: meetingID) }
     }
 
@@ -12366,6 +12391,7 @@ final class AppState: ObservableObject {
         guard !domains.isEmpty else { return .skip(reason: "no external attendees") }
         let payload = AttioMeetingPayload.from(meeting: meeting)
         let deviceId = DeviceIdentifier.getOrCreateDeviceId()
+        var providerWriteStarted = false
         do {
             var matches: [MinitiAPIService.AttioSearchRecord] = []
             for domain in domains {
@@ -12380,6 +12406,7 @@ final class AppState: ObservableObject {
                 return .skip(reason: "\(unique.count) matches, need exactly 1")
             }
             guard savedMeeting(id: meetingID) != nil, !isMeetingDeleted(meetingID) else { return .skip(reason: "meeting changed") }
+            providerWriteStarted = true
             if kind == .attio {
                 _ = try await service.attioSendMeeting(
                     deviceId: deviceId, meetingPayload: payload, targetObject: match.objectSlug,
@@ -12395,7 +12422,7 @@ final class AppState: ObservableObject {
             return .delivered
         } catch {
             DebugLogger.shared.log(.app, "Auto \(kind.label) sync failed: \(error.localizedDescription)")
-            return Self.deliveryOutcome(for: error)
+            return Self.deliveryOutcome(for: error, providerWriteStarted: providerWriteStarted)
         }
     }
     

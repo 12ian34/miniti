@@ -208,6 +208,25 @@ final class MeetingJourneyTests: XCTestCase {
         XCTAssertEqual(meeting.automaticCompletionExportedAt, meeting.endTime)
     }
 
+    func testCompletionWaitsForFirstConnectionEvidenceWithoutLosingIntent() throws {
+        let state = makeState()
+        state.autoAttioSync = true; state.autoTwentySync = false
+        state.accountDataPolicyRefusal = .init(revision: 1, meeting: .init(revision: 1, ready: true), integration: .init(revision: 1, ready: true))
+        state.reconcileIntegrationIdentity()
+        let meeting = Meeting(title: "Offline completion", endTime: Date())
+        meeting.attendees = [MeetingAttendee(email: "guest@customer.example", displayName: nil, domain: "customer.example", responseStatus: "accepted", isOrganizer: false, isSelf: false)]
+        meeting.automaticCompletionID = UUID(); meeting.automaticCompletionOwner = state.automaticCompletionOwner
+        container.mainContext.insert(meeting); try container.mainContext.save()
+        state.completeSavedMeetingExports(meeting)
+        XCTAssertNil(meeting.automaticCompletionExportedAt)
+        XCTAssertFalse(state.deliveryOutbox.items.contains { $0.meetingID == meeting.id })
+        state.applyAccountConnections(.init(accountOwned: true, connections: [.init(id: "x", label: "CRM", revision: 1)],
+            selectedID: "x", routingRevision: 1), provider: .attio)
+        XCTAssertEqual(meeting.automaticCompletionExportedAt, meeting.endTime)
+        XCTAssertEqual(state.deliveryOutbox.items.first { $0.meetingID == meeting.id }?.integration,
+                       .init(accountID: "acct_test", connectionID: "x"))
+    }
+
     func testCompletionCheckpointSaveFailureRetriesWithoutNeedingNavigation() throws {
         let state = makeState()
         let meeting = Meeting(title: "Checkpoint", endTime: Date())

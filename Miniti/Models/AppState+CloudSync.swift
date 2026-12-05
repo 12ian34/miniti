@@ -1119,12 +1119,16 @@ extension AppState {
         }.sorted { $0.startTime > $1.startTime }.map {
             AccountMeetingReview.Row(id: $0.id, title: $0.title, recordedHere: $0.cloudOriginRaw == "recorded_here")
         }
+        var verifiedProviders = Set<AccountIntegrationProvider>()
         if !Self.isRunningUnderXCTest {
-            for provider in AccountIntegrationProvider.allCases { await refreshAccountConnections(provider) }
+            for provider in AccountIntegrationProvider.allCases {
+                if await refreshAccountConnections(provider, refreshCalendar: false) { verifiedProviders.insert(provider) }
+            }
         }
         guard account == clientAuthManager.status.accountID, credential == clientAuthManager.credentialGeneration else { throw CloudSyncError.superseded }
         let counts = Dictionary(uniqueKeysWithValues: AccountIntegrationProvider.allCases.compactMap { provider -> (String, Int)? in
-            guard let state = accountConnectionStates[provider], state.error == nil, let list = state.list else { return nil }
+            guard verifiedProviders.contains(provider), let state = accountConnectionStates[provider],
+                  !state.loading, state.error == nil, let list = state.list else { return nil }
             return (provider.title, list.connections.count)
         })
         return AccountMeetingReview(account: account, credential: credential, rows: rows,

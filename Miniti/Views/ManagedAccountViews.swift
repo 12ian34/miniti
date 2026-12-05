@@ -3271,7 +3271,7 @@ struct AccountMeetingReviewSheet: View {
                 VStack(alignment: .leading, spacing: MinitiDesignSystem.Spacing.standard) {
                     Text("Meetings and calendar and CRM connections stay with their account. This device keeps its \(review.retainedCount) local meetings. They will not upload to another account automatically.")
                     ForEach(AccountIntegrationProvider.allCases, id: \.rawValue) { provider in
-                        Text(review.connectionCounts[provider.title].map { "\(provider.title): \($0) connections stay with this account" }
+                        Text(review.connectionCounts[provider.title].map { "\(provider.title): \($0) connection\($0 == 1 ? " stays" : "s stay") with this account" }
                              ?? "\(provider.title): connection count unavailable")
                             .foregroundStyle(ColorPalette.Text.secondary)
                     }

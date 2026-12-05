@@ -21,6 +21,8 @@ struct AccountConnectionList: Decodable, Equatable, Sendable {
     let connections: [AccountConnection]
     let selectedID: String?
     let routingRevision: Int?
+    /// The wire can also contain routing markers such as "none" or "legacy".
+    var selectedConnectionID: String? { connections.first { $0.id == selectedID }?.id }
     enum CodingKeys: String, CodingKey {
         case accountOwned = "account_owned", connections, selectedID = "selected_connection_id", routingRevision = "routing_revision"
     }
@@ -31,6 +33,22 @@ struct AccountConnectionState {
     var loading = false
     var error: String?
     var notice: String?
+    var selectionUncertain = false
+}
+
+/// Remember identity for prep-note retention and offline staging, never dispatch authority.
+struct IntegrationSelectionSnapshot: Codable {
+    let accountID: String
+    let selectedID: String?
+    let routingRevision: Int?
+
+    static func load(_ provider: AccountIntegrationProvider) -> Self? {
+        guard let bytes = UserDefaults.standard.data(forKey: "integrations.selection." + provider.rawValue) else { return nil }
+        return try? JSONDecoder().decode(Self.self, from: bytes)
+    }
+    func save(_ provider: AccountIntegrationProvider) {
+        UserDefaults.standard.set(try? JSONEncoder().encode(self), forKey: "integrations.selection." + provider.rawValue)
+    }
 }
 
 /// The durable destination of a queued CRM operation. Opaque IDs retain server spelling.
@@ -78,32 +96,39 @@ extension MinitiAPIService {
 }
 
 extension AppState {
-    var accountConnectionsEnabled: Bool { cloudOwnershipActive || accountDataPolicy.revision != nil }
+    var accountConnectionsEnabled: Bool {
+        meetingOwnership.state?.policyLatched == true || accountDataPolicy.revision != nil
+            || UserDefaults.standard.bool(forKey: "integrations.accountOwnershipObserved")
+    }
 
     func integrationEpoch(_ provider: AccountIntegrationProvider) -> UUID {
         if let value = integrationEpochs[provider] { return value }
         let value = UUID(); integrationEpochs[provider] = value; return value
     }
 
-    func invalidateIntegration(_ provider: AccountIntegrationProvider) {
+    func invalidateIntegration(_ provider: AccountIntegrationProvider, clearPreparation: Bool = false) {
         integrationEpochs[provider] = UUID()
         if provider == .google {
-            clearAccountCalendarCache()
+            clearAccountCalendarCache(clearPreparation: clearPreparation)
+            hasResolvedCalendarConnection = false // Invalidated evidence is unknown until the next answer.
         }
     }
 
     func reconcileIntegrationIdentity() {
+        if accountConnectionsEnabled { UserDefaults.standard.set(true, forKey: "integrations.accountOwnershipObserved") }
         let owner = clientAuthManager.status.accountID
         let generation = clientAuthManager.credentialGeneration
         guard integrationAccountID != owner || (integrationCredentialGeneration != nil && integrationCredentialGeneration != generation) else {
             integrationCredentialGeneration = generation
             return
         }
+        let changedAccount = integrationAccountID != nil && integrationAccountID != owner
         integrationAccountID = owner; integrationCredentialGeneration = generation
         UserDefaults.standard.set(owner, forKey: "integrations.cacheAccountID")
         for provider in AccountIntegrationProvider.allCases {
-            if accountConnectionsEnabled { invalidateIntegration(provider) }
+            if accountConnectionsEnabled { invalidateIntegration(provider, clearPreparation: changedAccount) }
             else { integrationEpochs[provider] = UUID() }
+            if changedAccount { UserDefaults.standard.removeObject(forKey: "integrations.selection." + provider.rawValue) }
         }
         accountConnectionStates = [:]
         if accountConnectionsEnabled {
@@ -117,8 +142,13 @@ extension AppState {
         reconcileIntegrationIdentity()
         guard let account = clientAuthManager.status.accountID else { throw MinitiAPIService.ServiceError.notEnrolled }
         let generation = clientAuthManager.credentialGeneration, epoch = integrationEpoch(provider)
-        let selected = accountConnectionStates[provider]?.list?.selectedID
-        if accountConnectionsEnabled {
+        let requiresAccount = accountConnectionsEnabled || destination != nil
+        let state = accountConnectionStates[provider]
+        let selected = state?.list?.selectedConnectionID
+        if requiresAccount {
+            guard let list = state?.list, list.accountOwned, state?.loading != true else {
+                throw MinitiAPIService.ServiceError.apiError(code: "connection_state_unavailable", message: "Connection information is not available yet. Try again shortly.", status: 503)
+            }
             guard let selected, destination == nil || destination == IntegrationDestination(accountID: account, connectionID: selected) else {
                 throw MinitiAPIService.ServiceError.apiError(code: "connection_required", message: "Choose a \(provider.title) connection before sending.", status: 409)
             }
@@ -126,7 +156,7 @@ extension AppState {
             throw MinitiAPIService.ServiceError.notEnrolled
         }
         return IntegrationRequestScope(provider: provider, accountID: account, credentialGeneration: generation,
-            connectionID: accountConnectionsEnabled ? selected : nil, isCurrent: { [weak self] in
+            connectionID: requiresAccount ? selected : nil, isCurrent: { [weak self] in
                 guard let self else { return false }
                 return self.clientAuthManager.status.accountID == account && self.clientAuthManager.credentialGeneration == generation
                     && self.integrationEpochs[provider] == epoch
@@ -134,32 +164,68 @@ extension AppState {
     }
 
     func integrationDestination(_ provider: AccountIntegrationProvider) -> IntegrationDestination? {
-        guard let account = clientAuthManager.status.accountID,
-              let id = accountConnectionStates[provider]?.list?.selectedID else { return nil }
-        return IntegrationDestination(accountID: account, connectionID: id)
+        guard let account = clientAuthManager.status.accountID else { return nil }
+        let state = accountConnectionStates[provider]
+        if let list = state?.list {
+            guard list.accountOwned, let id = list.selectedConnectionID else { return nil }
+            return .init(accountID: account, connectionID: id)
+        }
+        guard state?.selectionUncertain != true,
+              let saved = IntegrationSelectionSnapshot.load(provider), saved.accountID == account,
+              let id = saved.selectedID else { return nil }
+        return .init(accountID: account, connectionID: id)
     }
 
-    func refreshAccountConnections(_ provider: AccountIntegrationProvider) async {
-        guard accountConnectionsEnabled, let service = minitiAPIService else { return }
+    @discardableResult
+    func refreshAccountConnections(_ provider: AccountIntegrationProvider, requireAccountOwned: Bool = false,
+                                   refreshCalendar: Bool = true) async -> Bool {
+        guard accountConnectionsEnabled || requireAccountOwned, let service = minitiAPIService else { return false }
         reconcileIntegrationIdentity()
         let account = clientAuthManager.status.accountID, generation = clientAuthManager.credentialGeneration, epoch = integrationEpoch(provider)
         accountConnectionStates[provider, default: .init()].loading = true
         do {
             let list = try await service.accountConnections(provider)
-            guard account == clientAuthManager.status.accountID, generation == clientAuthManager.credentialGeneration, integrationEpochs[provider] == epoch else { return }
-            applyAccountConnections(list, provider: provider)
+            guard account == clientAuthManager.status.accountID, generation == clientAuthManager.credentialGeneration, integrationEpochs[provider] == epoch else { return false }
+            guard applyAccountConnections(list, provider: provider) else { return false }
+            if refreshCalendar, provider == .google, googleCalendarEnabled {
+                await refreshGoogleCalendarStatus(checkConnections: false)
+            }
+            return true
         } catch {
-            guard account == clientAuthManager.status.accountID, generation == clientAuthManager.credentialGeneration, integrationEpochs[provider] == epoch else { return }
+            guard account == clientAuthManager.status.accountID, generation == clientAuthManager.credentialGeneration, integrationEpochs[provider] == epoch else { return false }
             accountConnectionStates[provider, default: .init()].loading = false
             accountConnectionStates[provider, default: .init()].error = "Could not check \(provider.title). Try again."
+            return false
         }
     }
 
-    func applyAccountConnections(_ list: AccountConnectionList, provider: AccountIntegrationProvider) {
+    @discardableResult
+    func applyAccountConnections(_ list: AccountConnectionList, provider: AccountIntegrationProvider) -> Bool {
+        guard list.accountOwned, let account = clientAuthManager.status.accountID else {
+            accountConnectionStates[provider] = .init(error: "Account connections could not be confirmed. Try again.")
+            return false
+        }
+        UserDefaults.standard.set(true, forKey: "integrations.accountOwnershipObserved")
         let prior = accountConnectionStates[provider]?.list
-        if let old = prior?.routingRevision, let new = list.routingRevision, new < old { return }
-        if prior?.selectedID != list.selectedID || prior?.routingRevision != list.routingRevision { invalidateIntegration(provider) }
+        if prior == nil { integrationEpochs[provider] = UUID() }
+        if let old = prior?.routingRevision, let new = list.routingRevision, new < old {
+            accountConnectionStates[provider]?.loading = false
+            return false
+        }
+        let saved = IntegrationSelectionSnapshot.load(provider)
+        let baseline = prior.map { IntegrationSelectionSnapshot(accountID: account, selectedID: $0.selectedConnectionID, routingRevision: $0.routingRevision) }
+            ?? (saved?.accountID == account ? saved : nil)
+        if let baseline, baseline.selectedID != list.selectedConnectionID || baseline.routingRevision != list.routingRevision {
+            invalidateIntegration(provider, clearPreparation: baseline.selectedID != list.selectedConnectionID)
+        }
+        IntegrationSelectionSnapshot(accountID: account, selectedID: list.selectedConnectionID, routingRevision: list.routingRevision).save(provider)
         accountConnectionStates[provider] = .init(list: list)
+        // Only retry waiting completion work; ordinary list polls must not scan History.
+        if integrationCompletionWaiting {
+            integrationCompletionWaiting = false
+            reconcileAutomaticCompletions()
+        }
+        return true
     }
 
     func changeAccountConnection(_ provider: AccountIntegrationProvider, id: String?, disconnect: Bool = false) async {
@@ -170,22 +236,26 @@ extension AppState {
         let epoch = integrationEpoch(provider)
         accountConnectionStates[provider]?.list = nil
         accountConnectionStates[provider, default: .init()].loading = true
+        accountConnectionStates[provider, default: .init()].selectionUncertain = true
         accountConnectionStates[provider, default: .init()].error = nil
+        var notice: String?
         do {
-            var notice: String?
             let list: AccountConnectionList
             if disconnect, let id {
                 notice = try await service.disconnectAccountConnection(provider, id: id)
                 list = try await service.accountConnections(provider)
             } else { list = try await service.selectAccountConnection(provider, id: id) }
             guard account == clientAuthManager.status.accountID, generation == clientAuthManager.credentialGeneration, integrationEpochs[provider] == epoch else { return }
-            applyAccountConnections(list, provider: provider)
+            guard applyAccountConnections(list, provider: provider) else { return }
             accountConnectionStates[provider]?.notice = notice
-            if provider == .google, list.selectedID != nil, googleCalendarEnabled { await refreshGoogleCalendarStatus() }
+            if provider == .google, googleCalendarEnabled { await refreshGoogleCalendarStatus(checkConnections: false) }
         } catch {
             guard account == clientAuthManager.status.accountID, generation == clientAuthManager.credentialGeneration, integrationEpochs[provider] == epoch else { return }
             accountConnectionStates[provider, default: .init()].loading = false
-            accountConnectionStates[provider, default: .init()].error = "Could not change \(provider.title). Refresh its connections and try again."
+            accountConnectionStates[provider, default: .init()].notice = notice
+            accountConnectionStates[provider, default: .init()].error = notice == nil
+                ? "Could not confirm the change to \(provider.title). Refresh its connections and try again."
+                : "Disconnected. Could not refresh the remaining connections. Try Refresh."
         }
     }
     func connectAccountIntegration(_ provider: AccountIntegrationProvider) async {

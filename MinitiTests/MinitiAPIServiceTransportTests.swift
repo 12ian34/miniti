@@ -1,4 +1,5 @@
 import Foundation
+import SwiftData
 import XCTest
 #if IOS_TEST_TARGET
 @testable import MinitiMobile
@@ -537,6 +538,8 @@ extension MinitiAPIServiceTransportTests {
         do { _ = try await api.attioStatus(deviceId: deviceID); XCTFail("expected temporary refusal") }
         catch let error as MinitiAPIService.ServiceError {
             XCTAssertEqual(AppState.deliveryOutcome(for: error), .retry(reason: "connection service temporarily unavailable"))
+            XCTAssertEqual(AppState.deliveryOutcome(for: error, providerWriteStarted: true),
+                           .reject(reason: "send outcome unknown; check the CRM before sending again"))
         }
     }
 
@@ -569,6 +572,159 @@ final class AccountIntegrationStateTests: XCTestCase {
 
     private func list(_ id: String?, revision: Int) -> AccountConnectionList {
         .init(accountOwned: true, connections: [.init(id: "x", label: "First", revision: 1), .init(id: "y", label: "Second", revision: 1)], selectedID: id, routingRevision: revision)
+    }
+
+    private func event() throws -> MinitiAPIService.CalendarEvent {
+        try JSONDecoder().decode(MinitiAPIService.CalendarEvent.self, from: Data(
+            #"{"id":"prep-event","title":"Prepared call","start":"2026-12-06T12:00:00Z","end":"2026-12-06T13:00:00Z","isAllDay":false,"status":"confirmed","attendees":[]}"#.utf8))
+    }
+
+    func testFirstConnectionLoadAndRelaunchPreservePreparationNotes() throws {
+        let event = try event()
+        app.updatePrepNotes("My preparation", for: event)
+        app.integrationAccountID = nil // First upgrade has notes but no ownership baseline.
+        UserDefaults.standard.removeObject(forKey: "integrations.cacheAccountID")
+        app.reconcileIntegrationIdentity()
+        XCTAssertFalse(app.hasResolvedCalendarConnection)
+        XCTAssertEqual(app.prepNotes(for: event), "My preparation")
+        app.applyAccountConnections(list("x", revision: 1), provider: .google)
+        XCTAssertEqual(app.prepNotes(for: event), "My preparation")
+        XCTAssertNotNil(UserDefaults.standard.data(forKey: "calendarPrepNotes.v1"))
+        let relaunched = AppState()
+        relaunched.clientAuthManager = app.clientAuthManager
+        relaunched.accountDataPolicyRefusal = app.accountDataPolicyRefusal
+        relaunched.reconcileIntegrationIdentity()
+        relaunched.applyAccountConnections(list("x", revision: 1), provider: .google)
+        XCTAssertEqual(relaunched.prepNotes(for: event), "My preparation")
+        relaunched.applyAccountConnections(list("y", revision: 2), provider: .google)
+        XCTAssertEqual(relaunched.prepNotes(for: event), "", "a proven destination change clears former connection data")
+    }
+
+    func testDueCRMOnColdLaunchRetriesUnavailableListInsteadOfFailing() async throws {
+        StubURLProtocol.script = { _ in throw URLError(.notConnectedToInternet) }
+        let id = UUID()
+        XCTAssertTrue(app.deliveryOutbox.stageCRM(.attio, meetingID: UUID(), id: id,
+            integration: .init(accountID: "acct_test", connectionID: "x")))
+        XCTAssertTrue(app.deliveryOutbox.releaseCRM(id: id))
+        await app.deliveryOutbox.processDue()
+        try await TestSupport.waitUntil { self.app.deliveryOutbox.item(id: id)?.attempts == 1 }
+        XCTAssertEqual(app.deliveryOutbox.item(id: id)?.state, .pending)
+        XCTAssertEqual(app.deliveryOutbox.item(id: id)?.integration?.connectionID, "x")
+    }
+
+    func testUnavailableFirstCalendarListIsUnknownAndRetries() async throws {
+        app.googleCalendarEnabled = true
+        app.hasResolvedCalendarConnection = false
+        StubURLProtocol.script = { _ in throw URLError(.notConnectedToInternet) }
+        await app.refreshGoogleCalendarStatus()
+        XCTAssertFalse(app.hasResolvedCalendarConnection, "no list response is not proof of disconnection")
+    }
+
+    func testSameAccountCredentialRepairKeepsNotesButAccountDepartureClearsThem() throws {
+        let event = try event()
+        app.applyAccountConnections(list("x", revision: 1), provider: .google)
+        app.updatePrepNotes("Account notes", for: event)
+        app.integrationCredentialGeneration = -1
+        app.reconcileIntegrationIdentity()
+        XCTAssertEqual(app.prepNotes(for: event), "Account notes")
+        app.clientAuthManager.clearLocal()
+        app.reconcileIntegrationIdentity()
+        XCTAssertEqual(app.prepNotes(for: event), "")
+        XCTAssertNil(UserDefaults.standard.data(forKey: "calendarPrepNotes.v1"))
+    }
+
+    func testFirstOwnedListFencesEarlierLegacyScopeWithoutDeletingNotes() throws {
+        app.accountDataPolicyRefusal = nil
+        UserDefaults.standard.removeObject(forKey: "integrations.accountOwnershipObserved")
+        let scope = try app.integrationScope(.google)
+        let event = try event()
+        app.updatePrepNotes("Legacy preparation", for: event)
+        app.applyAccountConnections(list("x", revision: 1), provider: .google)
+        XCTAssertFalse(scope.isCurrent())
+        XCTAssertEqual(app.prepNotes(for: event), "Legacy preparation")
+    }
+
+    func testOfflineStagingUsesLastIdentityButDispatchStillNeedsFreshList() throws {
+        app.applyAccountConnections(list("x", revision: 1), provider: .attio)
+        app.accountConnectionStates = [:] // Relaunch: durable identity survives, freshness does not.
+        XCTAssertEqual(app.integrationDestination(.attio), .init(accountID: "acct_test", connectionID: "x"))
+        XCTAssertThrowsError(try app.integrationScope(.attio, destination: app.integrationDestination(.attio)))
+        app.applyAccountConnections(list("y", revision: 2), provider: .attio)
+        XCTAssertThrowsError(try app.integrationScope(.attio, destination: .init(accountID: "acct_test", connectionID: "x")))
+    }
+
+    func testColdCRMWithConfirmedDestinationReachesSavedMeeting() async throws {
+        let container = try TestSupport.makeInMemoryContainer()
+        app.modelContext = container.mainContext
+        let meeting = Meeting(title: "No external guest", endTime: Date())
+        container.mainContext.insert(meeting); try container.mainContext.save()
+        StubURLProtocol.script = { _ in StubURLProtocol.json(200,
+            #"{"account_owned":true,"connections":[{"id":"x","label":"Workspace","revision":1}],"selected_connection_id":"x","routing_revision":1}"#) }
+        let id = UUID()
+        XCTAssertTrue(app.deliveryOutbox.stageCRM(.attio, meetingID: meeting.id, id: id,
+            integration: .init(accountID: "acct_test", connectionID: "x")))
+        app.accountDataPolicyRefusal = nil
+        UserDefaults.standard.removeObject(forKey: "integrations.accountOwnershipObserved")
+        XCTAssertFalse(app.accountConnectionsEnabled, "simulate before the store latch loads")
+        XCTAssertTrue(app.deliveryOutbox.releaseCRM(id: id))
+        await app.deliveryOutbox.processDue()
+        XCTAssertEqual(app.deliveryOutbox.item(id: id)?.state, .skipped)
+        XCTAssertEqual(app.deliveryOutbox.item(id: id)?.lastError, "no external attendees")
+        XCTAssertEqual(StubURLProtocol.requests.count, 1, "load the account route before inspecting/sending the meeting")
+        XCTAssertTrue(StubURLProtocol.lastRequest?.url?.path.hasSuffix("/integrations/attio") == true)
+    }
+
+    func testLegacyDisconnectKeepsPreparationNotes() async throws {
+        app.accountDataPolicyRefusal = nil
+        UserDefaults.standard.removeObject(forKey: "integrations.accountOwnershipObserved")
+        app.googleCalendarEnabled = true; app.isGoogleCalendarConnected = true
+        let event = try event()
+        app.updatePrepNotes("Retain legacy notes", for: event)
+        StubURLProtocol.script = { _ in StubURLProtocol.json(401, #"{"error":"google_not_connected"}"#) }
+        await app.fetchUpcomingEvents()
+        XCTAssertFalse(app.isGoogleCalendarConnected)
+        XCTAssertEqual(app.prepNotes(for: event), "Retain legacy notes")
+    }
+
+    func testFailedSelectionThenRefreshRestoresCalendarAndNotes() async throws {
+        app.googleCalendarEnabled = true
+        app.applyAccountConnections(list("x", revision: 1), provider: .google)
+        let event = try event()
+        app.updatePrepNotes("Keep until a real change", for: event)
+        StubURLProtocol.script = { _ in throw URLError(.notConnectedToInternet) }
+        await app.changeAccountConnection(.google, id: nil)
+        XCTAssertEqual(app.prepNotes(for: event), "Keep until a real change")
+        StubURLProtocol.script = { request in
+            if request.url?.path.hasSuffix("/integrations/google") == true { return StubURLProtocol.json(200,
+                #"{"account_owned":true,"connections":[{"id":"x","label":"Calendar","revision":1}],"selected_connection_id":"x","routing_revision":1}"#) }
+            return StubURLProtocol.json(200, request.url?.path.hasSuffix("/status") == true ? #"{"connected":true}"# : #"{"events":[]}"#)
+        }
+        await app.refreshAccountConnections(.google)
+        XCTAssertTrue(app.isGoogleCalendarConnected)
+        XCTAssertEqual(app.prepNotes(for: event), "Keep until a real change")
+    }
+
+    func testAccountFalseAndRoutingMarkersNeverAuthorizeDispatch() throws {
+        XCTAssertFalse(app.applyAccountConnections(.init(accountOwned: false, connections: [], selectedID: nil, routingRevision: nil), provider: .attio))
+        XCTAssertThrowsError(try app.integrationScope(.attio))
+        XCTAssertNotNil(app.accountConnectionStates[.attio]?.error)
+        for marker in ["none", "legacy"] {
+            app.applyAccountConnections(list(marker, revision: 1), provider: .attio)
+            XCTAssertThrowsError(try app.integrationScope(.attio))
+            XCTAssertNil(app.integrationDestination(.attio))
+        }
+    }
+
+    func testBlockedMeetingStoreDoesNotActivateLegacyConnections() throws {
+        app.accountDataPolicyRefusal = nil
+        UserDefaults.standard.removeObject(forKey: "integrations.accountOwnershipObserved")
+        let container = try TestSupport.makeInMemoryContainer()
+        container.mainContext.insert(MeetingOwnershipState()); container.mainContext.insert(MeetingOwnershipState())
+        try container.mainContext.save()
+        app.modelContext = container.mainContext
+        app.configureMeetingOwnership()
+        XCTAssertTrue(app.meetingOwnership.blocked)
+        XCTAssertFalse(app.accountConnectionsEnabled)
     }
 
     func testSelectionInvalidatesScopeWithoutEnablingAutomationAndRejectsOldRevision() throws {
