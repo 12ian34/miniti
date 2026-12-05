@@ -1,6 +1,6 @@
 # Account integration connections and explicit routing
 
-Current release checkpoint, 2026-12-04: selected for [3.12.0](../releases/3.12.0.md), planning only. The [current account contract](../releases/3.12.0.md#current-account-and-registry-contract) supersedes all old S-stage, capability and compatible-version assumptions. B0–B3 is the shipped simple ownership design, with its separate production switch still pending. Original package IDs and the data/behavior contract below remain; do not build from the rejected cutover plan. The release checklist owns order and evidence.
+Current release checkpoint, 2026-12-04: selected for [3.12.0](../releases/3.12.0.md), implementation in progress locally; the release checklist owns tested slices and remaining gates. The [current account contract](../releases/3.12.0.md#current-account-and-registry-contract) supersedes all old S-stage, capability and compatible-version assumptions. B0–B3 is the shipped simple ownership design, with its separate production switch still pending. Original package IDs and the data/behavior contract below remain; do not build from the rejected cutover plan. The release checklist owns order and evidence.
 
 ## Deliverable and boundary
 
