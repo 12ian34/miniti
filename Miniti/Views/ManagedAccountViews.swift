@@ -3271,13 +3271,13 @@ struct AccountMeetingReviewSheet: View {
                 VStack(alignment: .leading, spacing: MinitiDesignSystem.Spacing.standard) {
                     Text("Meetings and calendar and CRM connections stay with their account. This device keeps its \(review.retainedCount) local meetings. They will not upload to another account automatically.")
                     Text("Pro and minutes used also stay with the account you leave. Accounts are not merged.")
+                    Text("Continuing replaces any earlier pending copy selection. Leave withdraws those copies; Cancel keeps your earlier choice.")
                     if allowCopy && review.canCopy {
                         let recordedCount = review.rows.filter(\.recordedHere).count
                         if recordedCount > 0 {
                             Toggle("Copy \(recordedCount) \(recordedCount == 1 ? "meeting" : "meetings") recorded here", isOn: $copyRecorded)
                                 .accessibilityIdentifier("account.dataReview.recorded")
                         }
-                        Text("Continuing replaces any earlier pending copy selection. Leave withdraws those copies; Cancel keeps your earlier choice.")
                         Text("Copies need Pro and Cloud on in the destination account. This does not turn Cloud on. Meetings set to Local and downloaded meetings are left here.")
                         let unknown = review.rows.filter { !$0.recordedHere }
                         if !unknown.isEmpty {

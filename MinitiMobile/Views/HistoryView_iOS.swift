@@ -198,7 +198,7 @@ struct HistoryView_iOS: View {
                             } label: {
                                 Label(meeting.isPinned ? "Unpin meeting" : "Pin meeting", systemImage: meeting.isPinned ? "pin.slash" : "pin")
                             }
-                            if meeting.endTime != nil {
+                            if meeting.endTime != nil && !appState.meetingBelongsToAnotherAccount(meeting) {
                                 Button {
                                     appState.setMeetingExcludedFromCloud(meeting, excluded: !meeting.syncExcluded)
                                 } label: {

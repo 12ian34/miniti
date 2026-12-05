@@ -1824,7 +1824,7 @@ struct SidebarHistoryItem: View {
         .contextMenu {
             MeetingFolderMoveMenu(meeting: meeting)
             Button(meeting.isPinned ? "Unpin meeting" : "Pin meeting", action: onTogglePin)
-            if meeting.endTime != nil {
+            if meeting.endTime != nil && !appState.meetingBelongsToAnotherAccount(meeting) {
                 Button(meeting.syncExcluded ? "Put on the cloud" : "Keep off the cloud") {
                     appState.setMeetingExcludedFromCloud(meeting, excluded: !meeting.syncExcluded)
                 }

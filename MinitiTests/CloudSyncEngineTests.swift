@@ -3665,9 +3665,16 @@ extension AccountMeetingReviewTests {
         row.cloudAccountID = "A"; row.cloudRevision = 7; row.syncedAt = Date()
         container.mainContext.insert(row); try container.mainContext.save()
         app.toggleMeetingCloudStorage(row)
+        XCTAssertFalse(app.setMeetingExcludedFromCloud(row, excluded: true))
         XCTAssertFalse(row.syncExcluded); XCTAssertEqual(row.cloudRevision, 7)
         XCTAssertTrue(try container.mainContext.fetch(FetchDescriptor<MeetingTombstone>()).isEmpty)
         XCTAssertNotNil(app.meetingCloudFeedback)
+        let tombstone = MeetingTombstone(id: row.id, cloudRevision: 7, cloudAccountID: "A")
+        container.mainContext.insert(tombstone); row.syncExcluded = true
+        try container.mainContext.save()
+        XCTAssertFalse(app.setMeetingExcludedFromCloud(row, excluded: false))
+        XCTAssertTrue(row.syncExcluded)
+        XCTAssertEqual(try container.mainContext.fetchCount(FetchDescriptor<MeetingTombstone>()), 1)
     }
 
     func testReviewErrorsUseActionableCopy() {
@@ -3698,5 +3705,43 @@ extension MeetingAccountCopyTests {
         try await copies.process(account: "B", credential: 1, transport: transport, now: Date().addingTimeInterval(40 * 86400), isCurrent: { true }, maySend: { _ in true })
         XCTAssertTrue(try copies.reconcile(remote, account: "B"))
         XCTAssertEqual(row.cloudAccountID, "A"); XCTAssertEqual(deferrals, 0)
+    }
+}
+
+
+extension MeetingAccountCopyTests {
+    func testWithdrawnDispatchedCopyKeepsFenceAfterLostOrHeldResponse() async throws {
+        for response in 0...2 {
+            let duringRequest = response != 0
+            let (host, copies, row, transport) = try fixture()
+            defer { withExtendedLifetime(host) {} }
+            let copy = try XCTUnwrap(copies.records().first)
+            copy.destinationAccount = nil
+            try host.context.save()
+            let originalID = row.id
+            var remoteDocument: [String: Any]?
+            transport.onRequest = {
+                remoteDocument = try? JSONSerialization.jsonObject(with: transport.documents[0]) as? [String: Any]
+                if duringRequest {
+                    do { try copies.withdrawUnbound() } catch { XCTFail("withdrawal failed: \(error)") }
+                }
+            }
+            if !duringRequest { transport.failure = .offline }
+            if response == 2 { transport.failure = .server(code: "copy_unreadable", status: 0) }
+            try await run(copies, transport)
+            if !duringRequest { try copies.withdrawUnbound() }
+            XCTAssertEqual(copy.state, "expired")
+            XCTAssertNotNil(copy.finishedAt); XCTAssertNil(copy.sentDocument)
+            XCTAssertLessThanOrEqual(copy.expiresAt, Date())
+            let remote = CloudMeetingState(id: copy.destinationID, revision: 1, deleted: false, updatedAt: Date(), document: remoteDocument)
+            var deferrals = 0
+            copies.didDefer = { _, _ in deferrals += 1 }
+            XCTAssertTrue(try copies.reconcile(remote, account: "B"))
+            XCTAssertEqual(deferrals, 0)
+            XCTAssertEqual(row.id, originalID)
+            XCTAssertEqual(try host.context.fetchCount(FetchDescriptor<Meeting>()), 1)
+            try await run(copies, transport, account: "C")
+            XCTAssertEqual(transport.calls.count, 1, "withdrawal never resends on another account")
+        }
     }
 }

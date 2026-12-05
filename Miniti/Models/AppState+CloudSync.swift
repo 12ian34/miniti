@@ -488,7 +488,7 @@ extension AppState: CloudSyncHost {
 
     @discardableResult
     func setMeetingExcludedFromCloud(_ meeting: Meeting, excluded: Bool) -> Bool {
-        guard !isMeetingDeleted(meeting.id), let modelContext else { return false }
+        guard !meetingBelongsToAnotherAccount(meeting), !isMeetingDeleted(meeting.id), let modelContext else { return false }
         if currentMeeting?.id == meeting.id { activeMeetingCloudOverride = excluded }
         let needsRemoval = excluded && meetingMayHaveCloudCopy(meeting)
         let saved = commit(.cloudSync, mutate: {

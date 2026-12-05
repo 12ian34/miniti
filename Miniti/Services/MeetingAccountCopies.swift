@@ -93,7 +93,17 @@ final class MeetingAccountCopies {
             $0.destinationAccount == nil && $0.state == "pending" && $0.grantID != retainedGrant
         }
         guard !rows.isEmpty else { return }
-        try save { for row in rows { self.finish(row, as: "cancelled") } }
+        let now = Date()
+        try save {
+            for row in rows {
+                if row.sentDocument != nil {
+                    // The server may have committed despite a lost reply. Stop sending while
+                    // retaining the incoming-ID fence used by expired unconfirmed copies.
+                    row.expiresAt = min(row.expiresAt, now)
+                    self.finish(row, as: "expired")
+                } else { self.finish(row, as: "cancelled") }
+            }
+        }
     }
 
     func cancelUnbound(grant: String) throws {
@@ -151,6 +161,7 @@ final class MeetingAccountCopies {
                     sourceAccount: copy.sourceAccount, grant: copy.grantID, document: document, account: account, credential: credential)
             } catch {
                 guard isCurrent() else { throw CloudSyncError.superseded }
+                guard copy.state == "pending" else { continue }
                 // Ordinary sync can recover an already-created copy from its change feed.
                 // Keep the mapping and exact request; the next poll retries consent, not a new item.
                 if error is CancellationError { throw error }
@@ -166,6 +177,7 @@ final class MeetingAccountCopies {
                 return
             }
             guard !Task.isCancelled, isCurrent(), copy.modelContext != nil, (copy.destinationAccount == nil || copy.destinationAccount == account) else { throw CloudSyncError.superseded }
+            guard copy.state == "pending" else { continue } // consent may have been withdrawn during transport
             switch result {
             case .copied(let state):
                 if copy.destinationAccount == nil { try bind(grant: copy.grantID, destination: account) }
