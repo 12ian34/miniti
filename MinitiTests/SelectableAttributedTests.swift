@@ -1646,7 +1646,12 @@ final class CoachingHistoryScreenPerformanceTests: XCTestCase {
                         speaker: turn % 2, timestamp: Double(turn * 60), isFinal: true)
                 })
         }
-        for meeting in meetings { container.mainContext.insert(meeting) }
+        for meeting in meetings {
+            // This measures populated Coaching history. The identified-self contract
+            // excludes unmarked multi-speaker recordings, covered separately.
+            meeting.selfSpeakerIDs = [0]
+            container.mainContext.insert(meeting)
+        }
         let store = CoachingOverviewStore()
         let computeStart = ProcessInfo.processInfo.systemUptime
         store.refreshIfNeeded(meetings: meetings)
