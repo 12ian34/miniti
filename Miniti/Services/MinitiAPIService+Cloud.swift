@@ -455,6 +455,7 @@ extension MinitiAPIService: MeetingCopyTransport {
         if status == 409, code == "owned_elsewhere" { return .destinationIDTaken }
         if code == "copy_no_longer_available" { return .noLongerAvailable }
         if status == 413 { return .tooLarge }
+        if (200..<300).contains(status), json["copied"] as? Bool == true, json["deleted"] as? Bool == true { return .noLongerAvailable }
         let fallback = (json["existing_id"] as? String).flatMap(UUID.init(uuidString:))
         if let state = CloudMeetingState(json: json, fallbackID: fallback), state.revision > 0, !state.deleted,
            let doc = state.document, let decoded = MeetingSyncDocument.decode(doc), decoded.id == state.id {

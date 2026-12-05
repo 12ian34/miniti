@@ -96,6 +96,12 @@ extension AppState: CloudSyncHost {
         guard let modelContext else { return }
         if meetingAccountCopies?.context !== modelContext {
             let copies = MeetingAccountCopies(context: modelContext) { [weak self] mutate in self?.cloudCommit(mutate) ?? false }
+            copies.maySettle = { [weak self] meeting in
+                guard let self else { return false }
+                return self.maySettleAccountCopy(meeting)
+            }
+            copies.willReidentify = { [weak self] id in self?.deliveryOutbox.removeAll(forMeeting: id) ?? false }
+            copies.didDefer = { [weak self] destination, source in self?.cloudSync.deferAccountCopy(destination: destination, source: source) }
             copies.didReidentify = { [weak self] old, new in
                 if self?.pendingOpenSavedMeetingID == old { self?.pendingOpenSavedMeetingID = new }
                 NotificationCenter.default.post(name: .minitiMeetingReidentified, object: nil, userInfo: ["old": old, "new": new])
@@ -158,6 +164,10 @@ extension AppState: CloudSyncHost {
         refreshMeetingOwnership()
     }
 
+    func maySettleAccountCopy(_ meeting: Meeting) -> Bool {
+        meeting.id != cloudUploadProtectedMeetingID && !finalizingInsightMeetingIDs.contains(meeting.id)
+    }
+
     func cloudProcessAccountCopies() async throws {
         guard cloudOwnershipActive, cloudOwnershipReady, cloudPauseReason == nil,
               let account = cloudAccountID, let service = minitiAPIService, let copies = meetingAccountCopies else { return }
@@ -165,7 +175,7 @@ extension AppState: CloudSyncHost {
         try await copies.process(account: account, credential: credential, transport: service, isCurrent: {
             self.cloudOwnershipReady && self.cloudPauseReason == nil && self.clientAuthManager.status.accountID == account &&
                 self.clientAuthManager.credentialGeneration == credential
-        }, maySend: { $0.id != self.cloudUploadProtectedMeetingID && !self.finalizingInsightMeetingIDs.contains($0.id) && !self.isMeetingDeleted($0.id) }, preserveFolder: preserveCopiedFolder)
+        }, maySend: { self.maySettleAccountCopy($0) && !self.isMeetingDeleted($0.id) }, preserveFolder: preserveCopiedFolder)
     }
 
     func cloudReconcileAccountCopy(_ state: CloudMeetingState) throws -> Bool {

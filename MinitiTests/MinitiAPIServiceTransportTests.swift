@@ -131,6 +131,12 @@ final class MinitiAPIServiceTransportTests: XCTestCase {
         } catch let error as CloudSyncError { XCTAssertEqual(error, .server(code: "copy_unreadable", status: 200)) }
     }
 
+    func testDeletedCopyReplayIsTerminalForOnlyThatItem() async throws {
+        StubURLProtocol.script = { _ in StubURLProtocol.json(200, #"{"copied":true,"deleted":true,"revision":2}"#) }
+        let result = try await api.copyMeeting(destinationID: UUID(), sourceID: UUID(), sourceAccount: "A", grant: "grant", document: Data("{}".utf8), account: "acct_test", credential: auth.credentialGeneration)
+        guard case .noLongerAvailable = result else { return XCTFail("a deleted replay must not hold later copies") }
+    }
+
     func testOwnedElsewhereWireResultDoesNotBecomeARevisionConflict() async throws {
         StubURLProtocol.script = { _ in StubURLProtocol.json(409, #"{"error":"owned_elsewhere"}"#) }
         let result = try await api.putMeeting(id: UUID(), baseRevision: 0, document: Data("{}".utf8))

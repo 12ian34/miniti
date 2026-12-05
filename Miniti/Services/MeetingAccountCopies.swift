@@ -10,6 +10,11 @@ final class MeetingAccountCopies {
     private(set) var blocked = false
     var didChange: () -> Void = {}
     var didReidentify: (UUID, UUID) -> Void = { _, _ in }
+    var maySettle: (Meeting) -> Bool = { _ in true }
+    var willReidentify: (UUID) -> Bool = { _ in true }
+    var didDefer: (UUID, UUID) -> Void = { _, _ in }
+    private var inboundAccount: String?
+    private var inboundIndex: [UUID: [MeetingAccountCopy]]?
     private var pendingNavigation: [(UUID, UUID)] = []
 
     private func publish() {
@@ -25,6 +30,7 @@ final class MeetingAccountCopies {
     }
 
     private func save(_ mutation: @escaping () -> Void) throws {
+        inboundIndex = nil
         blocked = !commit(mutation)
         guard !blocked else { throw CloudSyncError.server(code: "copy_local_save_failed", status: 0) }
         publish()
@@ -37,6 +43,14 @@ final class MeetingAccountCopies {
     }
 
     func records() throws -> [MeetingAccountCopy] { try context.fetch(FetchDescriptor<MeetingAccountCopy>()) }
+
+    private func finish(_ copy: MeetingAccountCopy, as state: String) {
+        copy.state = state; copy.finishedAt = Date(); copy.sentDocument = nil
+    }
+
+    private func fail(_ copy: MeetingAccountCopy, reason: String) throws {
+        try save { self.finish(copy, as: "unavailable"); copy.notice = reason }
+    }
 
     private func meeting(_ id: UUID) throws -> Meeting? {
         try context.fetch(FetchDescriptor<Meeting>(predicate: #Predicate { $0.id == id })).first
@@ -81,7 +95,12 @@ final class MeetingAccountCopies {
                  now: Date = Date(), isCurrent: () -> Bool, maySend: (Meeting) -> Bool,
                  preserveFolder: (MeetingAccountCopy, Meeting) -> Bool = { _, _ in true }) async throws {
         guard !blocked else { throw CloudSyncError.unavailable }
-        let pending = try records().filter { $0.state == "pending" }.sorted { $0.expiresAt < $1.expiresAt }
+        let cutoff = now.addingTimeInterval(-30 * 86400)
+        let old = try context.fetch(FetchDescriptor<MeetingAccountCopy>(predicate: #Predicate {
+            $0.finishedAt != nil && $0.finishedAt! < cutoff
+        }))
+        if !old.isEmpty { try save { for copy in old { self.context.delete(copy) } } }
+        let pending = try context.fetch(FetchDescriptor<MeetingAccountCopy>(predicate: #Predicate { $0.state == "pending" }, sortBy: [SortDescriptor(\.expiresAt)]))
         let expired = pending.filter { $0.expiresAt <= now }
         if !expired.isEmpty { try save { for copy in expired { copy.state = "expired"; copy.sentDocument = nil } } }
         var attempted = 0
@@ -92,7 +111,7 @@ final class MeetingAccountCopies {
             guard !Task.isCancelled, isCurrent() else { throw CloudSyncError.superseded }
             guard let local = try meeting(copy.sourceID), local.cloudAccountID == copy.sourceAccount else {
                 // An in-flight or lost-response copy must still reconcile a later cloud result.
-                if copy.sentDocument == nil { try save { copy.state = "cancelled" } }
+                if copy.sentDocument == nil { try save { self.finish(copy, as: "cancelled") } }
                 continue
             }
             guard !local.syncExcluded, maySend(local) else { continue }
@@ -116,6 +135,10 @@ final class MeetingAccountCopies {
                 // Ordinary sync can recover an already-created copy from its change feed.
                 // Keep the mapping and exact request; the next poll retries consent, not a new item.
                 if error is CancellationError { throw error }
+                if case CloudSyncError.server(let code, _) = error, code == "copy_unreadable" {
+                    try fail(copy, reason: code)
+                    continue
+                }
                 if case CloudSyncError.server(let code, _) = error,
                    ["grant_unavailable", "grant_bound_elsewhere"].contains(code) {
                     unavailableGrants.insert(copy.grantID)
@@ -128,13 +151,13 @@ final class MeetingAccountCopies {
             case .copied(let state):
                 try settle(copy, state: state, account: account, preserveFolder: preserveFolder)
             case .alreadyPresent:
-                try save { copy.state = "already_present"; copy.sentDocument = nil }
+                try save { self.finish(copy, as: "already_present") }
             case .destinationIDTaken:
                 try save { copy.destinationID = UUID(); copy.sentDocument = nil; copy.sentFingerprint = nil }
             case .noLongerAvailable:
-                try save { copy.state = "unavailable"; copy.sentDocument = nil }
+                try save { self.finish(copy, as: "unavailable") }
             case .tooLarge:
-                try save { copy.state = "too_large"; copy.sentDocument = nil }
+                try save { self.finish(copy, as: "too_large") }
             }
         }
     }
@@ -143,13 +166,20 @@ final class MeetingAccountCopies {
     /// Throws on a local commit failure so that the engine must retain its cursor.
     func reconcile(_ state: CloudMeetingState, account: String,
                    preserveFolder: (MeetingAccountCopy, Meeting) -> Bool = { _, _ in true }) throws -> Bool {
-        let id = state.id
-        let rows = try context.fetch(FetchDescriptor<MeetingAccountCopy>(predicate: #Predicate {
-            $0.destinationID == id && $0.destinationAccount == account
-        }))
-        guard let copy = rows.first(where: { ["pending", "expired"].contains($0.state) }) else { return false }
-        guard rows.count == 1, !blocked else { throw CloudSyncError.unavailable }
-        if state.deleted { try save { copy.state = "unavailable"; copy.sentDocument = nil }; return true }
+        if inboundIndex == nil || inboundAccount != account {
+            let rows = try context.fetch(FetchDescriptor<MeetingAccountCopy>(predicate: #Predicate {
+                $0.destinationAccount == account && ($0.state == "pending" || $0.state == "expired")
+            }))
+            inboundIndex = Dictionary(grouping: rows, by: \.destinationID)
+            inboundAccount = account
+        }
+        guard let rows = inboundIndex?[state.id], let copy = rows.first else { return false }
+        guard !blocked else { throw CloudSyncError.unavailable }
+        if rows.count != 1 {
+            try save { for row in rows { self.finish(row, as: "unavailable"); row.notice = "copy_mapping_collision" } }
+            return true
+        }
+        if state.deleted { try save { self.finish(copy, as: "unavailable") }; return true }
         try settle(copy, state: state, account: account, preserveFolder: preserveFolder)
         return true
     }
@@ -158,17 +188,23 @@ final class MeetingAccountCopies {
                         preserveFolder: (MeetingAccountCopy, Meeting) -> Bool) throws {
         guard !blocked, copy.destinationAccount == account, state.id != copy.sourceID, state.revision > 0,
               !state.deleted, let doc = state.document, let decoded = MeetingSyncDocument.decode(doc), decoded.id == state.id else {
-            throw CloudSyncError.server(code: "copy_unreadable", status: 0)
+            try fail(copy, reason: "copy_unreadable")
+            return
         }
         let source = try meeting(copy.sourceID)
         let destination = try meeting(state.id)
         guard destination == nil || source === destination else {
             // Never overwrite another local object or silently drop an original's edits.
-            throw CloudSyncError.server(code: "copy_local_collision", status: 0)
+            try fail(copy, reason: "copy_local_collision")
+            return
         }
         if let source {
-            guard source.cloudAccountID == copy.sourceAccount else { throw CloudSyncError.superseded }
-            guard preserveFolder(copy, source) else { throw CloudSyncError.server(code: "copy_folder_save_failed", status: 0) }
+            guard source.cloudAccountID == copy.sourceAccount else { try fail(copy, reason: "copy_source_changed"); return }
+            guard maySettle(source), willReidentify(source.id) else {
+                didDefer(copy.destinationID, source.id)
+                return
+            }
+            let folderPreserved = preserveFolder(copy, source)
             let unchanged = !source.syncExcluded && copy.sentFingerprint == MeetingSyncDocument.fingerprint(of: source)
             pendingNavigation.append((source.id, state.id))
             try save {
@@ -181,26 +217,31 @@ final class MeetingAccountCopies {
                 source.automaticCompletionSuspended = true
                 source.cloudAccountID = account
                 source.cloudOwnershipInitialized = true
-                source.cloudRevision = state.revision
+                // Changed local content must use the normal conflict/merge path against B,
+                // with the sent document as its baseline, not silently overwrite the replay.
+                source.cloudRevision = unchanged ? state.revision : 0
                 source.cloudRestoreRequested = false
                 source.syncStateRaw = nil
                 source.folderEditContentFingerprint = nil
-                MeetingSyncDocument.recordSyncBaseline(source, remote: decoded, in: self.context)
+                if !unchanged, let sent = copy.sentDocument,
+                   let original = try? JSONSerialization.jsonObject(with: sent) as? [String: Any] {
+                    MeetingSyncDocument.recordSyncBaseline(source, document: original)
+                } else { MeetingSyncDocument.recordSyncBaseline(source, remote: decoded, in: self.context) }
                 source.syncFingerprint = unchanged ? MeetingSyncDocument.fingerprint(of: source) : nil
-                source.localFingerprint = MeetingSyncDocument.fingerprint(of: source)
+                source.localFingerprint = unchanged ? MeetingSyncDocument.fingerprint(of: source) : copy.sentFingerprint
                 if source.syncExcluded {
                     self.context.insert(MeetingTombstone(id: state.id, cloudRevision: state.revision, cloudAccountID: account))
                     source.cloudRevision = 0; source.syncFingerprint = nil; source.syncedAt = nil
                 }
                 copy.destinationID = state.id
-                copy.state = "copied"
-                copy.sentDocument = nil
+                self.finish(copy, as: "copied")
+                if !folderPreserved { copy.notice = "folder_unavailable" }
             }
         } else {
             // The person deleted the source during/after dispatch. Preserve deletion on B too.
             try save {
                 self.context.insert(MeetingTombstone(id: state.id, cloudRevision: state.revision, cloudAccountID: account))
-                copy.destinationID = state.id; copy.state = "cancelled"; copy.sentDocument = nil
+                copy.destinationID = state.id; self.finish(copy, as: "cancelled")
             }
         }
     }

@@ -3325,6 +3325,109 @@ final class MeetingAccountCopyTests: XCTestCase {
         XCTAssertEqual(try copies.records().filter { $0.state == "pending" }.count, 30)
     }
 
+    func testFolderFailureIsBestEffortAndMalformedItemDoesNotBlockOrdinarySync() async throws {
+        let (host, copies, row, transport) = try fixture()
+        row.folderID = UUID(); try host.context.save()
+        try await copies.process(account: "B", credential: 1, transport: transport, isCurrent: { true }, maySend: { _ in true }, preserveFolder: { _, _ in false })
+        XCTAssertEqual(row.cloudAccountID, "B"); XCTAssertNotNil(row.folderID)
+        XCTAssertEqual(try copies.records().first?.notice, "folder_unavailable")
+        let bad = Meeting(title: "Bad copy reply", endTime: Date()); bad.cloudAccountID = "A"
+        host.context.insert(bad); try host.context.save()
+        try copies.prepare(ids: [bad.id], source: "A", grant: .init(id: "bad", expiresAt: Date().addingTimeInterval(600)))
+        try copies.bind(grant: "bad", destination: "B")
+        transport.result = .copied(.init(id: UUID(), revision: 1, deleted: false, updatedAt: nil, document: nil))
+        host.copyTransport = transport
+        let ownership = MeetingOwnershipController(); host.ownership = ownership
+        ownership.configure(context: host.context) { host.cloudCommit($0) }
+        _ = ownership.observe(account: "B", latch: true)
+        _ = await ownership.initialize(account: "B") { CloudManifest(entries: [], latestSeq: 0) }
+        let engine = CloudSyncEngine(), cloud = FakeCloudTransport()
+        engine.host = host; engine.transport = cloud; engine.defaults = UserDefaults(suiteName: "copy-failure-\(UUID())")!
+        await engine.sync(reason: "manual")
+        XCTAssertEqual(engine.phase, .idle)
+        XCTAssertNotNil(cloud.rows[row.id], "unrelated ordinary uploads still run")
+        XCTAssertEqual(try copies.records().first(where: { $0.sourceID == bad.id })?.state, "unavailable")
+        XCTAssertNil(cloud.rows[bad.id])
+    }
+
+    func testProtectionAppearingDuringDispatchDefersAcknowledgementAndPull() async throws {
+        let (host, copies, row, transport) = try fixture()
+        let original = row.id
+        var protected = false, deferred = 0
+        copies.maySettle = { _ in !protected }
+        copies.didDefer = { _, _ in deferred += 1 }
+        transport.onRequest = { protected = true }
+        try await run(copies, transport)
+        XCTAssertEqual(row.id, original); XCTAssertEqual(deferred, 1)
+        let pending = try XCTUnwrap(copies.records().first)
+        let doc = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(pending.sentDocument)) as? [String: Any])
+        let state = CloudMeetingState(id: pending.destinationID, revision: 1, deleted: false, updatedAt: nil, document: doc)
+        XCTAssertTrue(try copies.reconcile(state, account: "B"))
+        XCTAssertEqual(row.id, original); XCTAssertEqual(deferred, 2)
+        protected = false
+        XCTAssertTrue(try copies.reconcile(state, account: "B"))
+        XCTAssertEqual(row.id, state.id); XCTAssertEqual(host.allMeetings().count, 1)
+    }
+
+    func testConcurrentEditsUseSentBaselineAndOrdinaryDestinationConflictMerge() async throws {
+        let (host, copies, row, transport) = try fixture()
+        row.updatedAt = Date(timeIntervalSince1970: 1); try host.context.save()
+        transport.failure = .offline
+        try await run(copies, transport)
+        let pending = try XCTUnwrap(copies.records().first)
+        var remote = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(pending.sentDocument)) as? [String: Any])
+        let sentBaseline = MeetingSyncDocument.contentFingerprint(document: remote)
+        remote["notes"] = "Later remote edit"
+        let future = Date().addingTimeInterval(3600)
+        remote["updated_at"] = MeetingSyncDocument.formatter.string(from: future)
+        row.notes = "Local edit after dispatch"; try host.context.save()
+        transport.failure = nil
+        transport.result = .copied(.init(id: pending.destinationID, revision: 7, deleted: false, updatedAt: future, document: remote))
+        try await run(copies, transport)
+        XCTAssertEqual(row.syncedContentFingerprint, sentBaseline)
+        XCTAssertEqual(row.cloudRevision, 0, "force the existing merge instead of overwriting revision 7")
+        XCTAssertNotEqual(row.localFingerprint, MeetingSyncDocument.fingerprint(of: row), "scan must timestamp the local edit")
+        let cloud = FakeCloudTransport(), engine = CloudSyncEngine()
+        _ = cloud.seed(remote, updatedAt: future)
+        cloud.rows[row.id]?.revision = 7
+        engine.host = host; engine.transport = cloud; engine.defaults = UserDefaults(suiteName: "copy-merge-\(UUID())")!
+        await engine.sync(reason: "manual")
+        XCTAssertEqual(row.notes, "Later remote edit", "the ordinary both-changed timestamp rule applies")
+        XCTAssertEqual(cloud.rows[row.id]?.document["notes"] as? String, "Later remote edit")
+    }
+
+    func testProductionCopyWiringDefersRecordingAndInvalidatesOldDeliveries() async throws {
+        let (host, originalCopies, row, transport) = try fixture()
+        transport.failure = .offline
+        try await run(originalCopies, transport)
+        let app = AppState()
+        let oldMode = app.appModeRaw
+        defer { app.appModeRaw = oldMode }
+        app.appModeRaw = AppMode.managed.rawValue
+        let session = TestSupport.stubbedSession()
+        var credentials = TestSupport.enrolledCredentials(); credentials.accountID = "B"
+        app.clientAuthManager = TestSupport.enrolledAuthManager(session: session, credentials: credentials)
+        app.refreshClientAuthStatus()
+        app.modelContext = host.context
+        _ = app.meetingOwnership.observe(account: "B", latch: true)
+        _ = await app.meetingOwnership.initialize(account: "B") { CloudManifest(entries: [], latestSeq: 0) }
+        let pending = try XCTUnwrap(originalCopies.records().first)
+        let doc = try XCTUnwrap(JSONSerialization.jsonObject(with: XCTUnwrap(pending.sentDocument)) as? [String: Any])
+        let state = CloudMeetingState(id: pending.destinationID, revision: 1, deleted: false, updatedAt: nil, document: doc)
+        let oldID = row.id, webhookID = UUID(), crmID = UUID()
+        XCTAssertTrue(app.deliveryOutbox.stageWebhook(id: webhookID, meetingID: oldID, event: "meeting.saved", body: Data("{}".utf8), destination: "https://example.invalid"))
+        XCTAssertTrue(app.deliveryOutbox.stageCRM(.attio, meetingID: oldID, id: crmID))
+        app.currentMeeting = row
+        app.isRecording = true
+        XCTAssertTrue(try app.cloudReconcileAccountCopy(state))
+        XCTAssertEqual(row.id, oldID); XCTAssertNotNil(app.deliveryOutbox.item(id: webhookID))
+        app.isRecording = false
+        app.currentMeeting = nil
+        XCTAssertTrue(try app.cloudReconcileAccountCopy(state))
+        XCTAssertEqual(row.id, state.id)
+        XCTAssertNil(app.deliveryOutbox.item(id: webhookID)); XCTAssertNil(app.deliveryOutbox.item(id: crmID))
+    }
+
     func testFailedAcknowledgementSaveBlocksUntilDurableRetry() async throws {
         let (host, copies, row, transport) = try fixture()
         transport.onRequest = { host.commitFails = true }

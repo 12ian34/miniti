@@ -12326,6 +12326,7 @@ final class AppState: ObservableObject {
                 DebugLogger.shared.log(.app, "Auto \(kind.label) sync: \(unique.count) matches for domains \(domains) — skipping (need exactly 1)")
                 return .skip(reason: "\(unique.count) matches, need exactly 1")
             }
+            guard savedMeeting(id: meetingID) != nil, !isMeetingDeleted(meetingID) else { return .skip(reason: "meeting changed") }
             if kind == .attio {
                 _ = try await service.attioSendMeeting(
                     deviceId: deviceId, meetingPayload: payload, targetObject: match.objectSlug,

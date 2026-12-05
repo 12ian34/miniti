@@ -394,6 +394,13 @@ final class CloudSyncEngine: ObservableObject {
 
     /// Capture or final processing released a protected meeting. Reconcile skipped inbound
     /// rows as well as scanning its newly eligible durable transcript.
+    /// A copy can arrive while its source resumes capture/finalization or its outbox is
+    /// temporarily unwritable. Skip insertion, retain a reconcile for the next poll/release.
+    func deferAccountCopy(destination: UUID, source: UUID) {
+        deferredIncomingIDs.insert(source)
+        needsReconcile = true
+    }
+
     func noteLifecycleChange() {
         guard let host else { return }
         let released = deferredIncomingIDs.filter { !host.cloudProtectsIncoming($0) }

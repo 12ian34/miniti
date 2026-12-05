@@ -533,6 +533,8 @@ struct MainWindow: View {
             navigationHistory.reidentifyMeeting(old, as: new)
             if selectedMeetingID == old { selectedMeetingID = new }
             if historyOriginMeetingID == old { historyOriginMeetingID = new }
+            if coachingOriginMeetingID == old { coachingOriginMeetingID = new }
+            historyPageOrder = historyPageOrder.map { $0 == old ? new : $0 }
         }
         .onReceive(NotificationCenter.default.publisher(for: .minitiMeetingsImported)) { _ in
             // Settings-window imports (Granola CSV) insert meetings without any of the

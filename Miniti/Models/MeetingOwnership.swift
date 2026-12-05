@@ -147,6 +147,8 @@ final class MeetingAccountCopy {
     var sentFingerprint: String?
     var sentDocument: Data?
     var folderJSON: String?
+    var notice: String?
+    var finishedAt: Date?
 
     init(sourceID: UUID, sourceAccount: String, grantID: String, expiresAt: Date) {
         self.sourceID = sourceID
