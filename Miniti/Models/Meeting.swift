@@ -935,9 +935,8 @@ func resolvedShortSpeakerLabel(for speaker: Int, names: [String: String]? = nil,
     }
     if selfIDs == nil, speaker == DeepgramService.micSpeakerID { return "You" }
     if DeepgramService.isMicAppSpeakerID(speaker) {
-        // Compact contexts drop the "(mic)" disambiguation — color and grouping
-        // keep mic/system speakers distinct where space is tight.
-        return "S\(speaker - DeepgramService.micSpeakerID + 1)"
+        // Keep source identity visible even when microphone and remote ordinals match.
+        return "S\(speaker - DeepgramService.micSpeakerID + 1) (mic)"
     }
     return "S\(speaker + 1)"
 }

@@ -629,6 +629,17 @@ final class MeetingModelTests: XCTestCase, @unchecked Sendable {
         XCTAssertEqual(resolvedShortSpeakerLabel(for: 1, names: nil), "S2")
     }
 
+    func testCompactLabelsDistinguishMatchingMicrophoneAndRemoteOrdinals() {
+        for ordinal in 0..<3 {
+            XCTAssertNotEqual(
+                resolvedShortSpeakerLabel(for: ordinal, selfIDs: []),
+                resolvedShortSpeakerLabel(for: DeepgramService.micSpeakerID + ordinal, selfIDs: [])
+            )
+        }
+        XCTAssertEqual(resolvedShortSpeakerLabel(for: 1001, names: ["1001": "Ian"], selfIDs: []), "Ian")
+        XCTAssertEqual(resolvedShortSpeakerLabel(for: 1001, names: ["1001": "Ian"], selfIDs: [1001]), "You")
+    }
+
     func testResolvedShortSpeakerLabelUsesMappedName() {
         let names = ["1": "Chen"]
         XCTAssertEqual(resolvedShortSpeakerLabel(for: 1, names: names), "Chen")
@@ -658,7 +669,7 @@ final class MeetingModelTests: XCTestCase, @unchecked Sendable {
             resolvedSpeakerLabel(for: DeepgramService.micSpeakerID + 1, names: ["1001": "Priya"], selfIDs: []),
             "Priya"
         )
-        XCTAssertEqual(resolvedShortSpeakerLabel(for: DeepgramService.micSpeakerID + 1, names: nil, selfIDs: []), "S2")
+        XCTAssertEqual(resolvedShortSpeakerLabel(for: DeepgramService.micSpeakerID + 1, names: nil, selfIDs: []), "S2 (mic)")
     }
 
     func testResolvedShortSpeakerLabelHonorsExplicitSelfID() {

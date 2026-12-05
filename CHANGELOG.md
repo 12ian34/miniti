@@ -17,6 +17,7 @@
 - improvement: (macOS and iOS) check the language from a quiet prompt when transcription repeatedly struggles
 - improvement: (macOS and iOS) Coaching counts fillers in each segment's language and shows when language coverage is incomplete
 - improvement: (macOS and iOS) personal Coaching uses only your identified speaker; mark yourself in a transcript to include it
+- fix: (macOS and iOS) microphone and remote speakers with the same number have distinct labels
 - fix: (macOS) system audio is no longer lost when microphone buffers arrive too slowly
 - fix: (macOS and iOS) a warning appears when a slow connection loses audio or the final transcription cannot finish
 - fix: (macOS) the home shortcut hint now shows ⌘H

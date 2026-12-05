@@ -10,4 +10,5 @@
 - improvement: check the language from a quiet prompt when transcription repeatedly struggles
 - improvement: Coaching counts fillers in each segment's language and shows when language coverage is incomplete
 - improvement: personal Coaching uses only your identified speaker; mark yourself in a transcript to include it
+- fix: microphone and remote speakers with the same number have distinct labels
 - fix: a warning appears when a slow connection loses audio or the final transcription cannot finish
