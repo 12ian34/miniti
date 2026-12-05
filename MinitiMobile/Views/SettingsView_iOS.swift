@@ -901,6 +901,9 @@ private struct SettingsDetailView_iOS: View {
                         .foregroundStyle(.secondary)
 
                     if appState.googleCalendarEnabled {
+                    if appState.accountConnectionsEnabled {
+                        AccountConnectionPicker(provider: .google)
+                    } else {
                         HStack(spacing: 8) {
                             Circle()
                                 .fill(appState.isGoogleCalendarConnected ? ColorPalette.Status.connected : ColorPalette.Status.disconnected)
@@ -936,7 +939,8 @@ private struct SettingsDetailView_iOS: View {
                             }
                         }
 
-                        Text("Read-only access to calendar events. miniti never modifies your calendar.")
+                        }
+                    Text("Read-only access to calendar events. miniti never modifies your calendar.")
                             .font(.caption)
                             .foregroundStyle(.secondary)
 
@@ -958,6 +962,14 @@ private struct SettingsDetailView_iOS: View {
 
                 }
 
+                if category == .calendar, appState.accountConnectionsEnabled {
+                    Section("Account CRM connections") {
+                        Text("Attio").font(.headline)
+                        AccountConnectionPicker(provider: .attio)
+                        Text("Twenty").font(.headline)
+                        AccountConnectionPicker(provider: .twenty)
+                    }
+                }
                 if category == .calendar, appState.googleCalendarEnabled {
                     CalendarMeetingFiltersSection()
                 }

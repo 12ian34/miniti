@@ -55,6 +55,7 @@ final class DeliveryOutbox: ObservableObject {
         /// meeting-side handoff is durable. An attempted body is immutable across retries.
         var held: Bool? = nil
         var hasBeenAttempted: Bool? = nil
+        var integration: IntegrationDestination? = nil
     }
 
     /// What a sender reports back.
@@ -192,12 +193,12 @@ final class DeliveryOutbox: ObservableObject {
 
     /// Completion stages CRM work before acknowledging its durable meeting checkpoint.
     @discardableResult
-    func stageCRM(_ kind: Kind, meetingID: UUID, id: UUID) -> Bool {
+    func stageCRM(_ kind: Kind, meetingID: UUID, id: UUID, integration: IntegrationDestination? = nil) -> Bool {
         guard kind != .webhook else { return false }
         if let old = item(id: id) { return old.kind == kind && old.meetingID == meetingID && !invalidatedIDs.contains(id) }
         var next = items
         next.append(Item(id: id, kind: kind, meetingID: meetingID, event: "auto-sync", createdAt: now(),
-            attempts: 0, nextAttemptAt: now(), state: .pending, lastError: nil, body: nil, destination: nil, held: true))
+            attempts: 0, nextAttemptAt: now(), state: .pending, lastError: nil, body: nil, destination: nil, held: true, integration: integration))
         return commit(next)
     }
 
@@ -213,13 +214,13 @@ final class DeliveryOutbox: ObservableObject {
 
     /// CRM bodies still rebuild from saved state at dispatch; its retry policy is unchanged.
     @discardableResult
-    func enqueueCRM(_ kind: Kind, meetingID: UUID) -> Bool {
+    func enqueueCRM(_ kind: Kind, meetingID: UUID, integration: IntegrationDestination? = nil) -> Bool {
         precondition(kind != .webhook)
         guard !items.contains(where: { $0.kind == kind && $0.meetingID == meetingID && $0.state == .pending }) else { return true }
         let date = now()
         var next = items
         next.append(Item(id: UUID(), kind: kind, meetingID: meetingID, event: "auto-sync", createdAt: date,
-                         attempts: 0, nextAttemptAt: date, state: .pending, lastError: nil, body: nil, destination: nil))
+                         attempts: 0, nextAttemptAt: date, state: .pending, lastError: nil, body: nil, destination: nil, integration: integration))
         guard commit(next) else { return false }
         kick()
         return true

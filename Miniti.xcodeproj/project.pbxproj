@@ -174,7 +174,9 @@
 		DF00000100000000000000A1 /* DataFlowSummary.swift in Sources */ = {isa = PBXBuildFile; fileRef = DF00000100000000000000A0 /* DataFlowSummary.swift */; };
 		DF00000100000000000000A2 /* DataFlowSummary.swift in Sources */ = {isa = PBXBuildFile; fileRef = DF00000100000000000000A0 /* DataFlowSummary.swift */; };
 		CCF3D0C5DD23EFBB03A21C0A /* CloudSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CCB62B23F851FBC91393CD8F /* CloudSettingsView.swift */; };
+		055C0667E2A14AA9AA204BAD /* AccountConnectionPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5D316873BCCF43EF83479235 /* AccountConnectionPicker.swift */; };
 		CCAB18E5DADE6DFC642F009B /* CloudSettingsView.swift in Sources */ = {isa = PBXBuildFile; fileRef = CCB62B23F851FBC91393CD8F /* CloudSettingsView.swift */; };
+		201311326DE44EB889AFD572 /* AccountConnectionPicker.swift in Sources */ = {isa = PBXBuildFile; fileRef = 5D316873BCCF43EF83479235 /* AccountConnectionPicker.swift */; };
 		CCD5F92AEF942F2D79CEB10D /* MeetingSyncDocumentTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CCCB33852667003EA18A946A /* MeetingSyncDocumentTests.swift */; };
 		CC22AB953AED1C926F50A4FE /* MeetingSyncDocumentTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CCCB33852667003EA18A946A /* MeetingSyncDocumentTests.swift */; };
 		CC93D31D938C49C98375A6FC /* CloudSyncEngineTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = CCB308715C47F0EFA41C279A /* CloudSyncEngineTests.swift */; };
@@ -261,7 +263,9 @@
 		D1C137BF33D0B75A81E2E258 /* Foundation.framework in Frameworks */ = {isa = PBXBuildFile; fileRef = DBA60DE202C4E751DFC96A26 /* Foundation.framework */; };
 		DF63D87A8A8B470E8B9985D5 /* ManagedSessionJournalTests.swift in Sources */ = {isa = PBXBuildFile; fileRef = 404CEA61D4BA43EDA54B824B /* ManagedSessionJournalTests.swift */; };
 		46AE7BB54C9346559D960BD1 /* MeetingOwnership.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C20E7034CFB4D4DA7B616A4 /* MeetingOwnership.swift */; };
+		1969EEDFC26440FEAD1E5504 /* AccountIntegrations.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B005331D9FF40FFBF0030D3 /* AccountIntegrations.swift */; };
 		95C1F7CC6F314145845F548E /* MeetingOwnership.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6C20E7034CFB4D4DA7B616A4 /* MeetingOwnership.swift */; };
+		8D1FC3036DE44915A98EFA26 /* AccountIntegrations.swift in Sources */ = {isa = PBXBuildFile; fileRef = 6B005331D9FF40FFBF0030D3 /* AccountIntegrations.swift */; };
 		EA8E5B5D5CE44575BD7B5B62 /* MeetingAccountCopies.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB4D833A5ED3465984BD9918 /* MeetingAccountCopies.swift */; };
 		4A50982BE0504E619757EC9E /* MeetingAccountCopies.swift in Sources */ = {isa = PBXBuildFile; fileRef = BB4D833A5ED3465984BD9918 /* MeetingAccountCopies.swift */; };
 /* End PBXBuildFile section */
@@ -471,6 +475,7 @@
 		CC9797B767A692503713EF53 /* AppState+CloudSync.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = "AppState+CloudSync.swift"; sourceTree = "<group>"; };
 		DF00000100000000000000A0 /* DataFlowSummary.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = DataFlowSummary.swift; sourceTree = "<group>"; };
 		CCB62B23F851FBC91393CD8F /* CloudSettingsView.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudSettingsView.swift; sourceTree = "<group>"; };
+		5D316873BCCF43EF83479235 /* AccountConnectionPicker.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountConnectionPicker.swift; sourceTree = "<group>"; };
 		CCCB33852667003EA18A946A /* MeetingSyncDocumentTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingSyncDocumentTests.swift; sourceTree = "<group>"; };
 		CCB308715C47F0EFA41C279A /* CloudSyncEngineTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = CloudSyncEngineTests.swift; sourceTree = "<group>"; };
 		8E5E46140C8D43F08249C41D /* PurchaseReturnTests.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = PurchaseReturnTests.swift; sourceTree = "<group>"; };
@@ -492,6 +497,7 @@
 		CFD0451F60FB779D2C049287 /* AccountJourneys.swift */ = {isa = PBXFileReference; includeInIndex = 1; lastKnownFileType = sourcecode.swift; path = AccountJourneys.swift; sourceTree = "<group>"; };
 		DBA60DE202C4E751DFC96A26 /* Foundation.framework */ = {isa = PBXFileReference; lastKnownFileType = wrapper.framework; name = Foundation.framework; path = Platforms/iPhoneOS.platform/Developer/SDKs/iPhoneOS26.0.sdk/System/Library/Frameworks/Foundation.framework; sourceTree = DEVELOPER_DIR; };
 		6C20E7034CFB4D4DA7B616A4 /* MeetingOwnership.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingOwnership.swift; sourceTree = "<group>"; };
+		6B005331D9FF40FFBF0030D3 /* AccountIntegrations.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = AccountIntegrations.swift; sourceTree = "<group>"; };
 		BB4D833A5ED3465984BD9918 /* MeetingAccountCopies.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = MeetingAccountCopies.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
@@ -597,6 +603,7 @@
 				W42000010000000000000003 /* VoicePrintSettingsView.swift */,
 				B65000010000000000000003 /* HelpSettingsView.swift */,
 				CCB62B23F851FBC91393CD8F /* CloudSettingsView.swift */,
+				5D316873BCCF43EF83479235 /* AccountConnectionPicker.swift */,
 				D10000000000000000000022 /* TemplateSettingsViews.swift */,
 				D1000000000000000000000D /* PersistenceIssueBanner.swift */,
 				D10000000000000000000004 /* StoreRecoveryView.swift */,
@@ -630,6 +637,7 @@
 				DF00000100000000000000A0 /* DataFlowSummary.swift */,
 				CCAA041382F34C227825B8B5 /* MeetingTombstone.swift */,
 				6C20E7034CFB4D4DA7B616A4 /* MeetingOwnership.swift */,
+				6B005331D9FF40FFBF0030D3 /* AccountIntegrations.swift */,
 				D1000000000000000000000A /* AppState+Persistence.swift */,
 				A20000010000000000000008 /* Meeting.swift */,
 				D20000000000000000000090 /* MeetingSearchQuery.swift */,
@@ -1192,6 +1200,7 @@
 				W31000010000000000000001 /* SpeakerAttendeeMatcher.swift in Sources */,
 				W1000001000000000000001A /* WatchRecordingProtocol.swift in Sources */,
 				CCF3D0C5DD23EFBB03A21C0A /* CloudSettingsView.swift in Sources */,
+				055C0667E2A14AA9AA204BAD /* AccountConnectionPicker.swift in Sources */,
 				CCDD42A0227AC49BF517F4AB /* AppState+CloudSync.swift in Sources */,
 				DF00000100000000000000A1 /* DataFlowSummary.swift in Sources */,
 				CC7C059E805E2A4CE4DF9824 /* CloudSyncEngine.swift in Sources */,
@@ -1205,6 +1214,7 @@
 				CCD2ECA0C709430BBE56BCCD /* MeetingSyncDocument.swift in Sources */,
 				CC6442F5F8BF70CB16089514 /* MeetingTombstone.swift in Sources */,
 				46AE7BB54C9346559D960BD1 /* MeetingOwnership.swift in Sources */,
+				1969EEDFC26440FEAD1E5504 /* AccountIntegrations.swift in Sources */,
 				EA8E5B5D5CE44575BD7B5B62 /* MeetingAccountCopies.swift in Sources */,
 				D10000000000000000000023 /* TemplateSettingsViews.swift in Sources */,
 				D10000000000000000000020 /* CustomInsightTemplates.swift in Sources */,
@@ -1278,6 +1288,7 @@
 				W1000001000000000000000E /* WatchImportViews.swift in Sources */,
 				W1000001000000000000002A /* WatchRecordingProtocol.swift in Sources */,
 				CCAB18E5DADE6DFC642F009B /* CloudSettingsView.swift in Sources */,
+				201311326DE44EB889AFD572 /* AccountConnectionPicker.swift in Sources */,
 				CC27061722F7A9211C9FFBDB /* AppState+CloudSync.swift in Sources */,
 				DF00000100000000000000A2 /* DataFlowSummary.swift in Sources */,
 				CC4D21FCB569C1AE26FD32ED /* CloudSyncEngine.swift in Sources */,
@@ -1291,6 +1302,7 @@
 				CCA4D1DD67B6591D9E56B712 /* MeetingSyncDocument.swift in Sources */,
 				CC370E80975E0DE914450F09 /* MeetingTombstone.swift in Sources */,
 				95C1F7CC6F314145845F548E /* MeetingOwnership.swift in Sources */,
+				8D1FC3036DE44915A98EFA26 /* AccountIntegrations.swift in Sources */,
 				4A50982BE0504E619757EC9E /* MeetingAccountCopies.swift in Sources */,
 				D10000000000000000000024 /* TemplateSettingsViews.swift in Sources */,
 				D10000000000000000000021 /* CustomInsightTemplates.swift in Sources */,

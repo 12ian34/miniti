@@ -84,6 +84,19 @@ final class MinitiAPIService: @unchecked Sendable {
               mayDispatch: (@MainActor @Sendable () -> Bool)? = nil) async throws -> (Data, URLResponse) {
         try Task.checkCancellation()
         var correlated = original
+        let providerRequest = original.url?.path.range(of: "/(google|attio|twenty|integrations)/", options: .regularExpression) != nil
+        let integration = providerRequest ? IntegrationRequestScope.current : nil
+        let integrationOwner = providerRequest ? auth.status.accountID : nil
+        let integrationGeneration = providerRequest ? auth.credentialGeneration : nil
+        if let integration {
+            guard await integration.isCurrent() else { throw ServiceError.apiError(code: "connection_changed", message: "Your connection changed. Review it before sending again.", status: 409) }
+            correlated.setValue(integration.connectionID, forHTTPHeaderField: "X-Connection-ID")
+        }
+        let boundOwner = expectedOwner ?? integration.map { (account: $0.accountID, generation: $0.credentialGeneration) }
+            ?? integrationOwner.map { (account: $0, generation: integrationGeneration!) }
+        let dispatchCheck: (@MainActor @Sendable () -> Bool)? = integration.map { scope in
+            { @MainActor @Sendable in scope.isCurrent() && (mayDispatch?() ?? true) }
+        } ?? mayDispatch
         let context = AIRequestDiagnostics.current
         var correlation: UUID?
         if original.url?.path.hasSuffix("/insights") == true, let context,
@@ -95,10 +108,14 @@ final class MinitiAPIService: @unchecked Sendable {
         }
         let result: (Data, URLResponse)
         do {
-            result = try await sendAuthorized(correlated, requiresAuth: requiresAuth, expectedOwner: expectedOwner, mayDispatch: mayDispatch)
+            result = try await sendAuthorized(correlated, requiresAuth: requiresAuth, expectedOwner: boundOwner, mayDispatch: dispatchCheck)
         } catch let failure as SignInFailure {
             if preservingSignInCause { throw failure }
             throw ServiceError.serverError(failure.error.localizedDescription)
+        }
+        if providerRequest {
+            guard auth.status.accountID == integrationOwner, auth.credentialGeneration == integrationGeneration else { throw ServiceError.notEnrolled }
+            if let integration, !(await integration.isCurrent()) { throw ServiceError.apiError(code: "connection_changed", message: "Your connection changed. The last send may have completed; check the destination before retrying.", status: 409) }
         }
         if let correlation { context?.received(status: (result.1 as? HTTPURLResponse)?.statusCode, requestID: correlation) }
         return result
@@ -2302,7 +2319,7 @@ final class MinitiAPIService: @unchecked Sendable {
         return codingPath.map { $0.stringValue }.joined(separator: ".")
     }
 
-    private func validateResponse(_ response: URLResponse, data: Data) throws {
+    func validateResponse(_ response: URLResponse, data: Data) throws {
         guard let httpResponse = response as? HTTPURLResponse else {
             throw ServiceError.invalidResponse
         }
@@ -2313,6 +2330,11 @@ final class MinitiAPIService: @unchecked Sendable {
             DebugLogger.shared.log(.app, "API response error: status=\(httpResponse.statusCode), url=\(urlString), body=\(bodySnippet)")
         }
         
+        if !(200...299).contains(httpResponse.statusCode),
+           let error = try? Self.decoder.decode(APIError.self, from: data),
+           error.error.hasPrefix("connection_") || ["google_not_connected", "attio_not_connected", "twenty_not_connected"].contains(error.error) {
+            throw ServiceError.apiError(code: error.error, message: error.message ?? "Review this connection in Settings.", status: httpResponse.statusCode)
+        }
         switch httpResponse.statusCode {
         case 200...299:
             return // OK

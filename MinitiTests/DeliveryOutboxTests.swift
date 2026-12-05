@@ -44,6 +44,31 @@ final class DeliveryOutboxTests: XCTestCase {
         XCTAssertEqual(sent, 1)
     }
 
+    func testCRMCompletionRetainsOriginalDestinationAcrossReopenAndRestaging() async {
+        let id = UUID(), meeting = UUID()
+        let destination = IntegrationDestination(accountID: "account-a", connectionID: "opaque-lowercase-id")
+        let outbox = makeOutbox()
+        XCTAssertTrue(outbox.stageCRM(.attio, meetingID: meeting, id: id, integration: destination))
+        let restored = makeOutbox()
+        XCTAssertEqual(restored.item(id: id)?.integration, destination)
+        XCTAssertTrue(restored.stageCRM(.attio, meetingID: meeting, id: id,
+            integration: .init(accountID: "account-b", connectionID: "other")))
+        var sentDestination: IntegrationDestination?
+        restored.register(.attio) { item in sentDestination = item.integration; return .delivered }
+        XCTAssertTrue(restored.releaseCRM(id: id))
+        await restored.processDue()
+        XCTAssertEqual(sentDestination, destination)
+    }
+
+    func testLegacyCRMRowsDecodeWithoutADestination() throws {
+        let outbox = makeOutbox()
+        let id = UUID()
+        XCTAssertTrue(outbox.stageCRM(.twenty, meetingID: UUID(), id: id))
+        let data = try Data(contentsOf: storeURL)
+        XCTAssertFalse(String(decoding: data, as: UTF8.self).contains("integration"))
+        XCTAssertNil(makeOutbox().item(id: id)?.integration)
+    }
+
     func testScheduleIsBoundedAndThenTerminal() {
         XCTAssertEqual(DeliveryOutbox.nextDelay(afterAttempts: 1), 30)
         XCTAssertEqual(DeliveryOutbox.nextDelay(afterAttempts: 2), 120)

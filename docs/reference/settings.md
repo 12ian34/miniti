@@ -14,6 +14,12 @@ Single-word destinations grouped Setup / Meetings / Connections / Privacy / Supp
 
 macOS Configure opens the owning settings destination and anchor. Compact iPhone uses a value-based navigation path; regular iPad uses sidebar selection plus a bound detail path. An Account request clears stale detail navigation and focuses email. Resizing carries the visible top route/target to the new layout and clears the inactive stack. General is a real route; only nil selection returns to the list. Repeated requests are idempotent.
 
+## Account integration connections (3.12 local, activation gated)
+
+When the backend data-ownership policy is active, Calendar shows shared Google connections and CRM shows Attio/Twenty connections on Mac. iOS exposes account CRM connection management within Calendar without adding a sending workflow. “Stop using” selects explicit none on this device; “Disconnect from this account” confirms the impact on every device and returns provider revocation guidance. Failed status remains retryable, not proof of disconnection. Connection selection never changes calendar/automatic-recording or auto-send preferences. The account-transition review reports verified connection counts, or unavailable when they could not be read.
+
+Provider requests capture account, credential generation and routing epoch. Account/selection changes discard held results and clear account calendar/preparation caches. Manual CRM selections are keyed by account and connection. Queued and completion-staged CRM work stores its original account/connection; uncertain connection changes stop automatic retries and direct the person to check the CRM before manually sending. Pre-activation controls preserve the device-owned path. The [release checklist](../releases/3.12.0.md) owns evidence and remaining gates.
+
 ## Account
 
 Your account shows full verified email and pending replacement separately. Ways to sign in offers email and a recovery-key backup; device controls follow. Switch account is separate from restoring Pro purchase. Billing copy distinguishes Polar license restore on Mac and App Store restore on iOS from account authentication.

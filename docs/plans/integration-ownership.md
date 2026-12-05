@@ -69,3 +69,6 @@ Run affected backend checks and both Apple bundles when shared client code chang
 Close this plan only when its complete stated scope has delivery evidence. Independent discoveries get a new roadmap item; release blockers are recorded as explicit scope amendments before implementation.
 
 Rollback: retain owner-enforcing resolution after adoption; never restore device-owned fallback to a moved installation. Disable new transitions and preserve adopted tokens/selection metadata while fixing forward. [History](../archive/enrollment-identity-plan.md).
+
+
+Apple local implementation checkpoint (2026-12-05): shared account selectors, transition counts, account/routing response fences, calendar/preparation cache invalidation and durable CRM destinations are implemented. Controls remain gated by backend policy; automation preferences stay unchanged. A request already admitted to a provider may complete before a concurrent route change is observed; the client discards its stale response and stops automatic retries on `connection_changed`, because the remote outcome is unknown. Existing network-loss and partial-task retry semantics remain unchanged. The release checklist owns focused tests, native journeys, review and open hosted/device evidence; this is not activation acceptance.

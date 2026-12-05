@@ -240,6 +240,7 @@ struct AccountMeetingReview: Identifiable {
     let rows: [Row]
     let retainedCount: Int
     let canCopy: Bool
+    var connectionCounts: [String: Int] = [:]
 }
 
 struct AccountMeetingChoice {

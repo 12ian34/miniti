@@ -2730,6 +2730,40 @@ final class AccountJourneys: XCTestCase {
         XCTAssertTrue(app.buttons["account.continueAnonymous"].exists)
     }
 
+    func testAccountConnectionsStopAndExplicitSelection() {
+        launch("connections")
+        app.buttons["account.continueAnonymous"].clickOrTap()
+        XCTAssertTrue(app.buttons["account.continueAnonymous"].waitForNonExistence(timeout: 10))
+        #if os(iOS)
+        app.buttons["gearshape"].clickOrTap()
+        let calendar = app.buttons.matching(NSPredicate(format: "label BEGINSWITH 'Calendar,'")).firstMatch
+        reveal(calendar)
+        #else
+        app.typeKey(",", modifierFlags: .command)
+        let window = app.windows.containing(.textField, identifier: "Search settings").firstMatch
+        XCTAssertTrue(window.waitForExistence(timeout: 5))
+        let calendar = window.staticTexts["Calendar"].firstMatch
+        #endif
+        XCTAssertTrue(calendar.waitForExistence(timeout: 5), app.debugDescription)
+        calendar.clickOrTap()
+        let stop = app.buttons["connection.google.stop"]
+        #if os(iOS)
+        reveal(stop)
+        #endif
+        XCTAssertTrue(stop.waitForExistence(timeout: 10), app.debugDescription)
+        captureAppScreen("Account calendar connections")
+        stop.clickOrTap()
+        let use = app.buttons["connection.google.use.fixture-y"]
+        XCTAssertTrue(use.waitForExistence(timeout: 5))
+        XCTAssertTrue(stop.waitForNonExistence(timeout: 5))
+        #if os(iOS)
+        reveal(use)
+        #endif
+        use.clickOrTap()
+        XCTAssertTrue(stop.waitForExistence(timeout: 5), app.debugDescription)
+        captureAppScreen("Explicit second calendar connection")
+    }
+
     func testAccountDataReviewCancelAndLeaveAtLargeText() {
         launch("accountData", largeText: true)
         let anonymous = app.buttons["account.continueAnonymous"]

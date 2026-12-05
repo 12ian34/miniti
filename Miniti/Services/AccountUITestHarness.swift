@@ -150,7 +150,7 @@ enum AccountUITestHarness {
         #endif
         // Test-host preferences outlive a process. Keep the calendar fixture from
         // making later setup scenarios wait for an unhandled connection check.
-        state.googleCalendarEnabled = scenario == "calendar"
+        state.googleCalendarEnabled = ["calendar", "connections"].contains(scenario)
         if scenario == "calendar" {
             state.isGoogleCalendarConnected = true
             state.hasResolvedCalendarConnection = true
@@ -245,6 +245,34 @@ enum AccountUITestHarness {
             var body: [String: Any] = [:]
             var headers = ["Content-Type": "application/json"]
             switch path {
+            case let path where path.hasPrefix("/api/integrations/") && scenario == "connections":
+                let provider = String(path.split(separator: "/").last!)
+                let key = "fixture.connection." + provider
+                let identifier = ProcessInfo.processInfo.environment["MINITI_UI_TEST_ID"]!
+                let defaults = UserDefaults(suiteName: "miniti.ui.\(identifier)")!
+                if request.httpMethod == "POST" {
+                    let data: Data
+                    if let bytes = request.httpBody { data = bytes }
+                    else if let stream = request.httpBodyStream {
+                        stream.open(); defer { stream.close() }
+                        var bytes = [UInt8](repeating: 0, count: 4096)
+                        let count = stream.read(&bytes, maxLength: bytes.count)
+                        data = count > 0 ? Data(bytes.prefix(count)) : Data()
+                    } else { data = Data() }
+                    if let input = try? JSONSerialization.jsonObject(with: data) as? [String: Any] {
+                        defaults.set(input["connection_id"] as? String ?? "none", forKey: key)
+                    }
+                }
+                let selected = defaults.string(forKey: key) ?? "fixture-x"
+                body = ["account_owned": true, "connections": [
+                    ["id": "fixture-x", "label": "Studio account", "revision": 1],
+                    ["id": "fixture-y", "label": "Second account", "revision": 1]],
+                    "selected_connection_id": selected == "none" ? NSNull() : selected as Any,
+                    "routing_revision": selected == "fixture-x" ? 1 : 2]
+            case "/api/google/status" where scenario == "connections":
+                body = ["connected": true, "email": "fixture@example.invalid"]
+            case "/api/google/events" where scenario == "connections":
+                body = ["events": []]
             case "/api/google/status" where ProcessInfo.processInfo.environment["MINITI_UI_TEST_SCENARIO"] == "calendar":
                 body = ["connected": true, "email": "calendar@example.invalid"]
             case "/api/google/events" where ProcessInfo.processInfo.environment["MINITI_UI_TEST_SCENARIO"] == "calendar":
@@ -313,7 +341,7 @@ enum AccountUITestHarness {
             case "/api/usage": body = ["minutes_used": 0, "minutes_limit": 500, "resets_at": "2026-12-01T00:00:00Z", "tier": "free"]
                 if ["accountOwnership", "accountData", "subscriptionElsewhere", "appStoreMacPlan"].contains(scenario ?? "") { body["account_owns"] = 1 }
                 if scenario == "appStoreMacPlan" { body["app_store_subscription_ios_only"] = true }
-                if scenario == "accountData" {
+                if ["accountData", "connections"].contains(scenario ?? "") {
                     body["data_ownership_policy"] = 1
                     body["meeting_ownership"] = ["revision": 1, "ready": true]
                     body["integration_ownership"] = ["revision": 1, "ready": true]

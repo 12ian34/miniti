@@ -3312,6 +3312,14 @@ struct CRMSendSheet: View {
         let message: String?
     }
 
+    @EnvironmentObject private var appState: AppState
+    @State private var requestScope: IntegrationRequestScope?
+    private var accountProvider: AccountIntegrationProvider { provider == .attio ? .attio : .twenty }
+    private var scopeKey: String {
+        guard appState.accountConnectionsEnabled else { return "legacy" }
+        return "\(appState.clientAuthStatus.accountID ?? "signed-out").\(appState.accountConnectionStates[accountProvider]?.list?.selectedID ?? "none")"
+    }
+
     @Environment(\.dismiss) private var dismiss
     let meeting: Meeting
     let provider: CRMProvider
@@ -3396,6 +3404,11 @@ struct CRMSendSheet: View {
             deviceId = resolvedDeviceID
             await refreshStatus()
         }
+        .onChange(of: scopeKey) { _, _ in
+            results = []; requestScope = nil; status = nil
+            loadPersistedSelection()
+            Task { await refreshStatus() }
+        }
         .onAppear {
             installLocalEscapeMonitor()
         }
@@ -3443,6 +3456,9 @@ struct CRMSendSheet: View {
         VStack(alignment: .leading, spacing: 10) {
             sectionTitle("\(provider.displayName.lowercased()) account")
 
+            if appState.accountConnectionsEnabled {
+                AccountConnectionPicker(provider: accountProvider)
+            } else {
             HStack(spacing: 10) {
                 Circle()
                     .fill((status?.connected ?? false) ? ColorPalette.Status.connected : ColorPalette.Status.disconnected)
@@ -3467,6 +3483,7 @@ struct CRMSendSheet: View {
                 .disabled(deviceId == nil || isConnecting)
             }
 
+            }
             if let connectionError {
                 errorLine(connectionError)
             }
@@ -4029,7 +4046,12 @@ struct CRMSendSheet: View {
         defer { isLoadingStatus = false }
         DebugLogger.shared.log(.app, "[\(provider.rawValue)] status refresh start")
         do {
-            status = try await provider.status(using: api, deviceId: deviceId)
+            if appState.accountConnectionsEnabled { await appState.refreshAccountConnections(accountProvider) }
+            let scope = try appState.integrationScope(accountProvider)
+            let received = try await IntegrationRequestScope.$current.withValue(scope) { try await provider.status(using: api, deviceId: deviceId) }
+            guard scope.isCurrent() else { return }
+            requestScope = scope
+            status = received
             connectionError = nil
             DebugLogger.shared.log(
                 .app,
@@ -4124,12 +4146,13 @@ struct CRMSendSheet: View {
             "[\(provider.rawValue)] search start scope=\(selectedScope.label.lowercased()) query='\(trimmed.prefix(80))'"
         )
         do {
-            results = try await provider.search(
+            guard let scope = requestScope, scope.isCurrent() else { throw MinitiAPIService.ServiceError.apiError(code: "connection_changed", message: "Refresh the connection and choose a record again.", status: 409) }
+            results = try await IntegrationRequestScope.$current.withValue(scope) { try await provider.search(
                 using: api,
                 deviceId: deviceId,
                 query: trimmed,
                 objects: selectedScope.objectSlugs
-            )
+            ) }
             DebugLogger.shared.log(.app, "[\(provider.rawValue)] search success results=\(results.count)")
             if let selectedRecordID,
                let selectedRecordObject,
@@ -4169,14 +4192,15 @@ struct CRMSendSheet: View {
                 let previewItems = tasksToCreate.prefix(5).map(\.content).joined(separator: " | ")
                 DebugLogger.shared.log(.app, "[\(provider.rawValue)] selected tasks: \(previewItems)")
             }
-            let response = try await provider.send(
+            guard let scope = requestScope, scope.isCurrent() else { throw MinitiAPIService.ServiceError.apiError(code: "connection_changed", message: "Refresh the connection and choose a record again.", status: 409) }
+            let response = try await IntegrationRequestScope.$current.withValue(scope) { try await provider.send(
                 using: api,
                 deviceId: deviceId,
                 meetingPayload: meetingPayload,
                 targetObject: selectedRecordObject,
                 targetRecordID: selectedRecordID,
                 tasks: tasksToCreate
-            )
+            ) }
             if response.success {
                 let notePart = "\(response.noteIDs.count) note\(response.noteIDs.count == 1 ? "" : "s")"
                 let createdTaskCount = response.taskCount ?? response.taskIDs.count
@@ -4281,7 +4305,8 @@ struct CRMSendSheet: View {
     }
 
     private func persistedSelectionKey(_ suffix: String) -> String {
-        "crm.\(provider.rawValue).lastSelection.\(meeting.id.uuidString).\(suffix)"
+        if !appState.accountConnectionsEnabled { return "crm.\(provider.rawValue).lastSelection.\(meeting.id.uuidString).\(suffix)" }
+        return "crm.\(provider.rawValue).lastSelection.\(scopeKey).\(meeting.id.uuidString).\(suffix)"
     }
 
     private func installLocalEscapeMonitor() {

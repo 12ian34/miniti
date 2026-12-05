@@ -1119,8 +1119,17 @@ extension AppState {
         }.sorted { $0.startTime > $1.startTime }.map {
             AccountMeetingReview.Row(id: $0.id, title: $0.title, recordedHere: $0.cloudOriginRaw == "recorded_here")
         }
+        if !Self.isRunningUnderXCTest {
+            for provider in AccountIntegrationProvider.allCases { await refreshAccountConnections(provider) }
+        }
+        guard account == clientAuthManager.status.accountID, credential == clientAuthManager.credentialGeneration else { throw CloudSyncError.superseded }
+        let counts = Dictionary(uniqueKeysWithValues: AccountIntegrationProvider.allCases.compactMap { provider -> (String, Int)? in
+            guard let state = accountConnectionStates[provider], state.error == nil, let list = state.list else { return nil }
+            return (provider.title, list.connections.count)
+        })
         return AccountMeetingReview(account: account, credential: credential, rows: rows,
-                                    retainedCount: all.count, canCopy: account != nil && clientAuthManager.isEnrolled && !clientAuthManager.keyNeedsReauthentication)
+                                    retainedCount: all.count, canCopy: account != nil && clientAuthManager.isEnrolled && !clientAuthManager.keyNeedsReauthentication,
+                                    connectionCounts: counts)
     }
 
     /// Validation precedes minting; persisted consent precedes membership mutation.

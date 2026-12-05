@@ -1577,6 +1577,9 @@ struct IntegrationsSettingsView: View {
                     .foregroundStyle(.secondary)
                 
                 if appState.googleCalendarEnabled {
+                    if appState.accountConnectionsEnabled {
+                        AccountConnectionPicker(provider: .google)
+                    } else {
                     HStack(spacing: 8) {
                         Circle()
                             .fill(appState.isGoogleCalendarConnected ? ColorPalette.Status.connected : ColorPalette.Status.disconnected)
@@ -1611,6 +1614,7 @@ struct IntegrationsSettingsView: View {
                         }
                     }
                     
+                    }
                     Text("Read-only access to calendar events. miniti never modifies your calendar.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
@@ -1640,6 +1644,7 @@ struct IntegrationsSettingsView: View {
 
             if content == .crm {
             Section("Attio CRM") {
+                if appState.accountConnectionsEnabled { AccountConnectionPicker(provider: .attio) }
                 Toggle("Enable \"Send to Attio\"", isOn: $attioExportEnabled)
                 Text(attioExportEnabled
                      ? "\"Send to Attio\" is available in saved meeting history."
@@ -1657,6 +1662,7 @@ struct IntegrationsSettingsView: View {
             .id("integrations.attio")
 
             Section("Twenty CRM") {
+                if appState.accountConnectionsEnabled { AccountConnectionPicker(provider: .twenty) }
                 Toggle("Enable \"Send to Twenty\"", isOn: $twentyExportEnabled)
                 Text(twentyExportEnabled
                      ? "\"Send to Twenty\" is available in saved meeting history."

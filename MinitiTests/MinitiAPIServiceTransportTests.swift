@@ -478,3 +478,155 @@ extension MinitiAPIServiceTransportTests {
         XCTAssertEqual(context.fields(mode: "questions", error: CancellationError())["status"], "200")
     }
 }
+
+
+extension MinitiAPIServiceTransportTests {
+    @MainActor
+    func testAccountConnectionSelectionSendsExplicitNoneWithProof() async throws {
+        StubURLProtocol.script = { _ in StubURLProtocol.json(200,
+            #"{"account_owned":true,"connections":[{"id":"opaque-id","label":"Workspace","revision":2}],"selected_connection_id":null,"routing_revision":3}"#) }
+        let list = try await api.selectAccountConnection(.attio, id: nil)
+        XCTAssertNil(list.selectedID)
+        XCTAssertEqual(list.connections.first?.id, "opaque-id")
+        let request = try XCTUnwrap(StubURLProtocol.lastRequest)
+        XCTAssertNotNil(request.value(forHTTPHeaderField: "X-Request-Proof"))
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: TestSupport.bodyData(of: request)) as? [String: Any])
+        XCTAssertTrue(body["connection_id"] is NSNull)
+        XCTAssertEqual(body["action"] as? String, "select")
+    }
+
+    @MainActor
+    func testIntegrationScopePreservesOpaqueIDAndDropsHeldResponseAfterRouteChange() async throws {
+        let app = AppState()
+        app.clientAuthManager = auth
+        app.reconcileIntegrationIdentity()
+        let scope = try app.integrationScope(.attio)
+        let bound = IntegrationRequestScope(provider: .attio, accountID: scope.accountID,
+            credentialGeneration: scope.credentialGeneration, connectionID: "opaque-lower-id", isCurrent: scope.isCurrent)
+        StubURLProtocol.script = { _ in StubURLProtocol.json(200, #"{"connected":true}"#) }
+        let gate = StubURLProtocol.ResponseGate(); StubURLProtocol.context.gate = gate
+        let task = Task { try await IntegrationRequestScope.$current.withValue(bound) {
+            try await api.attioStatus(deviceId: deviceID)
+        } }
+        try await TestSupport.waitUntil { !StubURLProtocol.requests.isEmpty }
+        XCTAssertEqual(StubURLProtocol.lastRequest?.value(forHTTPHeaderField: "X-Connection-ID"), "opaque-lower-id")
+        app.invalidateIntegration(.attio)
+        gate.release()
+        do { _ = try await task.value; XCTFail("a stale status cannot publish") }
+        catch let MinitiAPIService.ServiceError.apiError(code, _, status) {
+            XCTAssertEqual(code, "connection_changed"); XCTAssertEqual(status, 409)
+        }
+        let count = StubURLProtocol.requests.count
+        do { _ = try await IntegrationRequestScope.$current.withValue(bound) { try await api.attioStatus(deviceId: deviceID) }; XCTFail("closed route must not dispatch") }
+        catch { }
+        XCTAssertEqual(StubURLProtocol.requests.count, count)
+    }
+
+    @MainActor
+    func testConnectionRefusalIsTerminalForAutomaticDelivery() async throws {
+        StubURLProtocol.script = { _ in StubURLProtocol.json(409, #"{"error":"connection_changed","message":"Review connection"}"#) }
+        do { _ = try await api.attioStatus(deviceId: deviceID); XCTFail("expected typed refusal") }
+        catch let error as MinitiAPIService.ServiceError {
+            XCTAssertEqual(AppState.deliveryOutcome(for: error), .reject(reason: "connection changed; check the CRM before sending again"))
+        }
+    }
+
+    @MainActor
+    func testConnectionRefreshBusyKeepsBoundedAutomaticRetry() async throws {
+        StubURLProtocol.script = { _ in StubURLProtocol.json(503, #"{"error":"connection_refresh_busy"}"#) }
+        do { _ = try await api.attioStatus(deviceId: deviceID); XCTFail("expected temporary refusal") }
+        catch let error as MinitiAPIService.ServiceError {
+            XCTAssertEqual(AppState.deliveryOutcome(for: error), .retry(reason: "connection service temporarily unavailable"))
+        }
+    }
+
+    @MainActor
+    func testProviderReplyCannotSurviveCredentialClearing() async throws {
+        StubURLProtocol.script = { _ in StubURLProtocol.json(200, #"{"connected":true}"#) }
+        let gate = StubURLProtocol.ResponseGate(); StubURLProtocol.context.gate = gate
+        let task = Task { try await api.attioStatus(deviceId: deviceID) }
+        try await TestSupport.waitUntil { !StubURLProtocol.requests.isEmpty }
+        auth.clearLocal()
+        gate.release()
+        do { _ = try await task.value; XCTFail("former account response must be discarded") }
+        catch { }
+    }
+}
+
+@MainActor
+final class AccountIntegrationStateTests: XCTestCase {
+    private var app: AppState!
+    override func setUp() async throws {
+        StubURLProtocol.reset()
+        let session = TestSupport.stubbedSession()
+        let auth = TestSupport.enrolledAuthManager(session: session)
+        app = AppState(); app.clientAuthManager = auth
+        app.minitiAPIService = MinitiAPIService(session: session, auth: auth)
+        app.accountDataPolicyRefusal = .init(revision: 1, meeting: .init(revision: 1, ready: true), integration: .init(revision: 1, ready: true))
+        app.reconcileIntegrationIdentity()
+    }
+    override func tearDown() async throws { StubURLProtocol.reset(); app = nil }
+
+    private func list(_ id: String?, revision: Int) -> AccountConnectionList {
+        .init(accountOwned: true, connections: [.init(id: "x", label: "First", revision: 1), .init(id: "y", label: "Second", revision: 1)], selectedID: id, routingRevision: revision)
+    }
+
+    func testSelectionInvalidatesScopeWithoutEnablingAutomationAndRejectsOldRevision() throws {
+        let preferences = (app.googleCalendarEnabled, app.autoAttioSync, app.autoTwentySync)
+        app.applyAccountConnections(list("x", revision: 1), provider: .attio)
+        let scope = try app.integrationScope(.attio)
+        XCTAssertTrue(scope.isCurrent())
+        app.applyAccountConnections(list("y", revision: 2), provider: .attio)
+        XCTAssertFalse(scope.isCurrent())
+        XCTAssertThrowsError(try app.integrationScope(.attio, destination: .init(accountID: "acct_test", connectionID: "x")))
+        app.applyAccountConnections(list("x", revision: 1), provider: .attio)
+        XCTAssertEqual(app.accountConnectionStates[.attio]?.list?.selectedID, "y")
+        XCTAssertEqual(app.googleCalendarEnabled, preferences.0)
+        XCTAssertEqual(app.autoAttioSync, preferences.1)
+        XCTAssertEqual(app.autoTwentySync, preferences.2)
+    }
+
+    func testUncertainStopClearsUsableRouteAndShowsRetry() async throws {
+        app.applyAccountConnections(list("x", revision: 1), provider: .attio)
+        StubURLProtocol.script = { _ in throw URLError(.timedOut) }
+        await app.changeAccountConnection(.attio, id: nil)
+        XCTAssertNil(app.accountConnectionStates[.attio]?.list)
+        XCTAssertNotNil(app.accountConnectionStates[.attio]?.error)
+        XCTAssertThrowsError(try app.integrationScope(.attio))
+    }
+
+    func testHeldListCannotRestoreRouteAfterAccountChange() async throws {
+        StubURLProtocol.script = { _ in StubURLProtocol.json(200,
+            #"{"account_owned":true,"connections":[{"id":"x","label":"Old account","revision":1}],"selected_connection_id":"x","routing_revision":1}"#) }
+        let gate = StubURLProtocol.ResponseGate(); StubURLProtocol.context.gate = gate
+        let task = Task { await app.refreshAccountConnections(.attio) }
+        try await TestSupport.waitUntil { !StubURLProtocol.requests.isEmpty }
+        app.clientAuthManager.clearLocal()
+        app.reconcileIntegrationIdentity()
+        gate.release(); await task.value
+        XCTAssertNil(app.accountConnectionStates[.attio])
+    }
+
+    func testOldCalendarFailureCannotClearNewConnection() async throws {
+        let enabled = app.googleCalendarEnabled
+        defer { app.googleCalendarEnabled = enabled }
+        app.googleCalendarEnabled = true
+        app.applyAccountConnections(list("x", revision: 1), provider: .google)
+        app.isGoogleCalendarConnected = true
+        StubURLProtocol.script = { _ in StubURLProtocol.json(409, #"{"error":"connection_changed"}"#) }
+        let gate = StubURLProtocol.ResponseGate(); StubURLProtocol.context.gate = gate
+        let task = Task { await app.fetchUpcomingEvents() }
+        try await TestSupport.waitUntil { !StubURLProtocol.requests.isEmpty }
+        app.applyAccountConnections(list("y", revision: 2), provider: .google)
+        app.isGoogleCalendarConnected = true
+        gate.release(); await task.value
+        XCTAssertTrue(app.isGoogleCalendarConnected)
+        XCTAssertEqual(app.accountConnectionStates[.google]?.list?.selectedID, "y")
+    }
+
+    func testExplicitNoneCannotFallThroughToAnAvailableConnection() {
+        app.applyAccountConnections(list(nil, revision: 3), provider: .google)
+        XCTAssertThrowsError(try app.integrationScope(.google))
+        XCTAssertNil(app.integrationDestination(.google))
+    }
+}
