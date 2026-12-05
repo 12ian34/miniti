@@ -4002,10 +4002,17 @@ final class AccountJourneys: XCTestCase {
     func testHomeStatsPopulatedAtLargeTextKeepsStartVisible() {
         launch("first", largeText: true, screenshotScene: "home", interfaceScale: 2)
         let stats = app.buttons["home.stats.select"]
-        XCTAssertTrue(stats.waitForExistence(timeout: 10)); stats.clickOrTap()
+        XCTAssertTrue(stats.waitForExistence(timeout: 10))
+        if stats.value as? String != "shown" { stats.clickOrTap() }
         let heading = app.descendants(matching: .any)["home.stats.heading"].firstMatch
         XCTAssertTrue(heading.waitForExistence(timeout: 10), app.debugDescription)
         XCTAssertTrue(app.buttons["home.start"].isHittable)
+        XCTAssertFalse(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Personal stats cover' OR value BEGINSWITH 'Personal stats cover'")).firstMatch.exists)
+        app.buttons["home.stats.info"].clickOrTap()
+        XCTAssertTrue(app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH 'Personal stats cover' OR value BEGINSWITH 'Personal stats cover'")).firstMatch.waitForExistence(timeout: 5))
+        captureAppScreen("Home stats explanation on request")
+        app.buttons["home.stats.info.close"].clickOrTap()
+        XCTAssertTrue(app.buttons["home.stats.info.close"].waitForNonExistence(timeout: 5))
         captureAppScreen("Populated Home stats at large text")
         #if os(macOS)
         let scroller = app.scrollViews.containing(.any, identifier: "home.stats.heading").firstMatch
@@ -4023,12 +4030,18 @@ final class AccountJourneys: XCTestCase {
         XCTAssertTrue(app.buttons["account.continueAnonymous"].waitForNonExistence(timeout: 10))
         let stats = app.buttons["home.stats.select"]
         XCTAssertTrue(stats.waitForExistence(timeout: 5))
-        stats.clickOrTap()
+        if stats.value as? String != "shown" { stats.clickOrTap() }
         XCTAssertEqual(stats.value as? String, "shown")
         XCTAssertTrue(app.buttons["home.start"].isHittable)
         let heading = app.descendants(matching: .any)["home.stats.heading"].firstMatch
         XCTAssertTrue(heading.waitForExistence(timeout: 5), app.debugDescription)
         captureAppScreen("Shared Home stats empty state")
+        XCTAssertFalse(app.buttons["Hide stats"].exists)
+        stats.clickOrTap()
+        XCTAssertEqual(stats.value as? String, "hidden")
+        XCTAssertTrue(heading.waitForNonExistence(timeout: 5))
+        stats.clickOrTap()
+        XCTAssertTrue(heading.waitForExistence(timeout: 5))
         #if os(macOS)
         let divider = app.descendants(matching: .any)["home.calendar.resize"].firstMatch
         XCTAssertTrue(divider.waitForExistence(timeout: 5), app.debugDescription)

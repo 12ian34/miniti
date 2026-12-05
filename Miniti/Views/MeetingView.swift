@@ -580,9 +580,7 @@ struct ReadyStateView: View {
                        appState.pendingAutoStartEvent == nil {
                         HomeSetupStateObserver(state: appState.homeSetupState) {
                             if appState.isHomeStatsVisible {
-                                HomeStatsPanel(store: coachingStore) {
-                                    appState.setHomeStatsHidden(true)
-                                }
+                                HomeStatsPanel(store: coachingStore)
                             }
                         }
                     }
@@ -774,6 +772,7 @@ private struct HomeCalendarSidebarLayout<Content: View, CalendarContent: View>: 
     @AppStorage("home.calendarWidth.v1") private var preferredWidth = Double(MinitiDesignSystem.HomeSetup.calendarSidebarWidth)
     @State private var dragStart: CGFloat?
     @State private var hoveringDivider = false
+    @FocusState private var dividerFocused: Bool
 
     var body: some View {
         GeometryReader { geometry in
@@ -855,12 +854,14 @@ private struct HomeCalendarSidebarLayout<Content: View, CalendarContent: View>: 
             }
             .gesture(DragGesture(minimumDistance: 1, coordinateSpace: .global)
                 .onChanged { value in
-                    if dragStart == nil { dragStart = width }
+                    if dragStart == nil { dragStart = width; dividerFocused = false }
                     if let dragStart { setWidth(dragStart - value.translation.width) }
                 }
-                .onEnded { _ in dragStart = nil })
+                .onEnded { _ in dragStart = nil; dividerFocused = false })
             .onTapGesture(count: 2) { setWidth(MinitiDesignSystem.HomeSetup.calendarSidebarWidth) }
             .focusable()
+            .focused($dividerFocused)
+            .onKeyPress(.escape) { dividerFocused = false; return .handled }
             .accessibilityElement()
             .accessibilityLabel("Calendar width")
             .accessibilityIdentifier("home.calendar.resize")

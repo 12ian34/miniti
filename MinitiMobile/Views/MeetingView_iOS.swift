@@ -776,7 +776,7 @@ struct ReadyStateView_iOS: View {
                 if let coachingStore, appState.pendingAutoStartEvent == nil {
                     HomeSetupStateObserver(state: appState.homeSetupState) {
                         if appState.isHomeStatsVisible {
-                            HomeStatsPanel(store: coachingStore) { appState.setHomeStatsHidden(true) }
+                            HomeStatsPanel(store: coachingStore)
                         }
                     }
                 }

@@ -1123,6 +1123,10 @@ extension AppState {
         homeSetupState.mainContent == .stats && !homeSetupState.statsHidden
     }
 
+    func toggleHomeStats() {
+        setHomeStatsHidden(isHomeStatsVisible)
+    }
+
     func selectHomeStats() {
         homeSetupState.hidden = true
         homeSetupState.statsHidden = false
@@ -1316,7 +1320,7 @@ struct HomeStatsButton: View {
     @EnvironmentObject private var appState: AppState
     var body: some View {
         HomeSetupStateObserver(state: appState.homeSetupState) {
-            Button { appState.selectHomeStats() } label: {
+            Button { appState.toggleHomeStats() } label: {
                 MinitiHomeActionLabel(icon: "chart.bar", label: "stats",
                     isEmphasized: appState.isHomeStatsVisible, fillsFooterCell: fillsFooterCell)
             }

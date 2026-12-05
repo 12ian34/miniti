@@ -4416,7 +4416,7 @@ struct TopicTag: View {
 /// Shared Home content; the navigation root supplies its existing Coaching store.
 struct HomeStatsPanel: View {
     @ObservedObject var store: CoachingOverviewStore
-    var onHide: () -> Void = {}
+    @State private var showsInfo = false
     @Environment(\.readingMetrics) private var readingMetrics
 
     var body: some View {
@@ -4429,15 +4429,21 @@ struct HomeStatsPanel: View {
                     .font(.system(size: readingMetrics.dialogHeadingSize, weight: .semibold))
                     .accessibilityAddTraits(.isHeader)
                 Spacer(minLength: MinitiDesignSystem.Spacing.standard)
-                Button(action: onHide) {
-                    MinitiControlLabel(role: .secondary, height: nil) {
-                        Text("hide").font(.system(size: readingMetrics.dialogBodySize))
-                            .padding(.vertical, MinitiDesignSystem.Spacing.small)
-                    }
+                Button { showsInfo.toggle() } label: {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: readingMetrics.dialogBodySize))
+                        .foregroundStyle(ColorPalette.Text.secondary)
+                        .minitiMinimumControlTarget()
                 }
-                    .buttonStyle(.plain)
-                    .accessibilityLabel("Hide stats")
-                    .help("Hide stats. Select Stats on Home or restore them in Settings, General.")
+                .buttonStyle(.plain)
+                .accessibilityLabel("About your stats")
+                .accessibilityIdentifier("home.stats.info")
+                .help("How your stats are counted")
+                #if os(iOS)
+                .minitiSheet(isPresented: $showsInfo) { statsInfo }
+                #else
+                .popover(isPresented: $showsInfo) { statsInfo.frame(width: 360) }
+                #endif
             }
             if totals.count == 0 {
                 Text("Finish a recording to see your stats here. Recordings from miniti on Mac, iPhone and Apple Watch count when they are in this device's history.")
@@ -4461,16 +4467,44 @@ struct HomeStatsPanel: View {
                     tile(coaching.coveredMeetings == 0 ? "unavailable" : String(coaching.questionsAsked), label: "questions you asked", icon: "questionmark.bubble", accent: ColorPalette.Coaching.questions)
                     tile(HomeStats.formatMinutes(totals.longestMinutes), spoken: HomeStats.spokenMinutes(totals.longestMinutes), label: "longest meeting", icon: "hourglass", accent: ColorPalette.Accent.purple)
                 }
-                Text("Personal stats cover \(coaching.coveredMeetings) of \(totals.count) meetings with your speaker identified. Filler counts cover \(coaching.fillerMeetings). Personal metrics need transcribed speech in a meeting longer than 5 seconds. If your voice is not identified, mark yourself in its transcript. Top filler is the word most often top in a meeting.")
-                    .font(.system(size: readingMetrics.dialogBodySize))
-                    .foregroundStyle(ColorPalette.Text.secondary)
-                    .fixedSize(horizontal: false, vertical: true)
             }
         }
         .foregroundStyle(ColorPalette.Text.primary)
         .frame(maxWidth: MinitiDesignSystem.HomeSetup.maximumWidth, alignment: .leading)
         .accessibilityElement(children: .contain)
         .accessibilityIdentifier("home.stats.panel")
+    }
+
+    private var statsInfo: some View {
+        VStack(alignment: .leading, spacing: MinitiDesignSystem.Spacing.standard) {
+            HStack(alignment: .top) {
+                Text("About your stats")
+                    .font(.system(size: readingMetrics.dialogHeadingSize, weight: .semibold))
+                    .fixedSize(horizontal: false, vertical: true)
+                Spacer(minLength: MinitiDesignSystem.Spacing.standard)
+                Button { showsInfo = false } label: {
+                    Image(systemName: "xmark").minitiMinimumControlTarget()
+                }
+                .buttonStyle(.plain)
+                .accessibilityLabel("Close stats explanation")
+                .accessibilityIdentifier("home.stats.info.close")
+            }
+            ScrollView {
+                VStack(alignment: .leading, spacing: MinitiDesignSystem.Spacing.standard) {
+                    Text("Personal stats cover \(store.homeCoaching.coveredMeetings) of \(store.homeTotals.count) meetings where your speaker is identified. Filler counts cover \(store.homeCoaching.fillerMeetings).")
+                    Text("Personal metrics need transcribed speech in a meeting longer than 5 seconds. Mark yourself in a transcript to include your voice.")
+                    Text("Top filler is the word most often top in a meeting.")
+                }
+                .fixedSize(horizontal: false, vertical: true)
+            }
+            #if os(macOS)
+            .frame(maxHeight: 450)
+            .fixedSize(horizontal: false, vertical: true)
+            #endif
+        }
+        .font(.system(size: readingMetrics.dialogBodySize))
+        .foregroundStyle(ColorPalette.Text.primary)
+        .padding(MinitiDesignSystem.Spacing.page)
     }
 
     private func tile(_ value: String, spoken: String? = nil, label: String, icon: String, accent: Color) -> some View {
