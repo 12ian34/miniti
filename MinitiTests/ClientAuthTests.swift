@@ -2546,6 +2546,8 @@ final class ClientAuthTests: XCTestCase {
         }
         manager.requireAccessChoice(reason: "deviceAlreadyEnrolled")
         manager.resetUnreadableCredentialByChoice()
+        manager.chooseAnonymousAccess() // Retry setup preserves the explicit reset authorization.
+        XCTAssertEqual(manager.accessChoiceReason, "continueAfterReset")
         let result = await coordinator.ensure(trigger: "explicit reset")
         XCTAssertTrue(result)
         XCTAssertFalse(Paths.hits.contains("/api/auth/migrate"))

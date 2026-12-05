@@ -475,7 +475,7 @@ struct RestoreRecoveryKeySheet: View {
                     isRestoring = false
                 } else { performRestore(choice: nil) }
             } catch {
-                self.error = error.localizedDescription
+                self.error = AppState.accountChangeFailure(error)
                 isRestoring = false
             }
         }
@@ -824,7 +824,7 @@ struct ManagedAccessChoiceCard: View {
                         meetingReview = review
                         return
                     }
-                } catch { appState.managedEnrollmentError = error.localizedDescription; return }
+                } catch { appState.managedEnrollmentError = AppState.accountChangeFailure(error); return }
             }
             guard await appState.continueWithoutSigningIn(resetUnreadable: resetUnreadable, meetingChoice: choice) else { return }
             if let onContinued { onContinued() }
@@ -3046,7 +3046,7 @@ struct EmailSignInSheet: View {
                             isWorking = false
                         } else { await join(id, choice: nil) }
                     } catch {
-                        self.error = error.localizedDescription
+                        self.error = AppState.accountChangeFailure(error)
                         canRetryLink = true
                         isWorking = false
                     }
@@ -3272,8 +3272,12 @@ struct AccountMeetingReviewSheet: View {
                     Text("Meetings and calendar and CRM connections stay with their account. This device keeps its \(review.retainedCount) local meetings. They will not upload to another account automatically.")
                     Text("Pro and minutes used also stay with the account you leave. Accounts are not merged.")
                     if allowCopy && review.canCopy {
-                        Toggle("Copy \(review.rows.filter(\.recordedHere).count) meetings recorded here", isOn: $copyRecorded)
-                            .accessibilityIdentifier("account.dataReview.recorded")
+                        let recordedCount = review.rows.filter(\.recordedHere).count
+                        if recordedCount > 0 {
+                            Toggle("Copy \(recordedCount) \(recordedCount == 1 ? "meeting" : "meetings") recorded here", isOn: $copyRecorded)
+                                .accessibilityIdentifier("account.dataReview.recorded")
+                        }
+                        Text("Continuing replaces any earlier pending copy selection. Leave withdraws those copies; Cancel keeps your earlier choice.")
                         Text("Copies need Pro and Cloud on in the destination account. This does not turn Cloud on. Meetings set to Local and downloaded meetings are left here.")
                         let unknown = review.rows.filter { !$0.recordedHere }
                         if !unknown.isEmpty {

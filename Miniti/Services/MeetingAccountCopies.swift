@@ -60,15 +60,8 @@ final class MeetingAccountCopies {
     func prepare(ids: Set<UUID>, source: String, grant: MeetingExportGrant,
                  folders: [UUID: MeetingFolder] = [:], targetHash: String? = nil) throws {
         guard !blocked, !ids.isEmpty, grant.expiresAt > Date() else { throw CloudSyncError.unavailable }
-        let existing = try records()
-        let rows = try ids.map { id -> Meeting in
-            guard let row = try meeting(id), row.endTime != nil, !row.syncExcluded, maySettle(row), row.cloudOriginRaw != "downloaded",
-                  row.cloudAccountID == nil || row.cloudAccountID == source,
-                  !existing.contains(where: { $0.sourceID == id && $0.state == "pending" }) else {
-                throw CloudSyncError.server(code: "copy_selection_changed", status: 0)
-            }
-            return row
-        }
+        try validateSelection(ids: ids, source: source)
+        let rows = try ids.compactMap { try meeting($0) }
         try save {
             for row in rows {
                 let copy = MeetingAccountCopy(sourceID: row.id, sourceAccount: source, grantID: grant.id, expiresAt: grant.expiresAt)
@@ -81,6 +74,26 @@ final class MeetingAccountCopies {
                 self.context.insert(copy)
             }
         }
+    }
+
+    func validateSelection(ids: Set<UUID>, source: String, allowingGrant: String? = nil) throws {
+        let existing = try records()
+        for id in ids {
+            guard let row = try meeting(id), row.endTime != nil, !row.syncExcluded, maySettle(row), row.cloudOriginRaw != "downloaded",
+                  row.cloudAccountID == nil || row.cloudAccountID == source,
+                  !existing.contains(where: { $0.sourceID == id && $0.state == "pending" && $0.grantID != allowingGrant }) else {
+                throw CloudSyncError.server(code: "copy_selection_changed", status: 0)
+            }
+        }
+    }
+
+    /// A new explicit Continue replaces earlier unbound consent. Cancel on the sheet never calls this.
+    func withdrawUnbound(except retainedGrant: String? = nil) throws {
+        let rows = try records().filter {
+            $0.destinationAccount == nil && $0.state == "pending" && $0.grantID != retainedGrant
+        }
+        guard !rows.isEmpty else { return }
+        try save { for row in rows { self.finish(row, as: "cancelled") } }
     }
 
     func cancelUnbound(grant: String) throws {
@@ -103,12 +116,12 @@ final class MeetingAccountCopies {
         guard !blocked else { throw CloudSyncError.unavailable }
         let cutoff = now.addingTimeInterval(-30 * 86400)
         let old = try context.fetch(FetchDescriptor<MeetingAccountCopy>(predicate: #Predicate {
-            $0.finishedAt != nil && $0.finishedAt! < cutoff
+            $0.finishedAt != nil && $0.finishedAt! < cutoff && $0.state != "expired"
         }))
         if !old.isEmpty { try save { for copy in old { self.context.delete(copy) } } }
         let pending = try context.fetch(FetchDescriptor<MeetingAccountCopy>(predicate: #Predicate { $0.state == "pending" }, sortBy: [SortDescriptor(\.expiresAt)]))
         let expired = pending.filter { $0.expiresAt <= now }
-        if !expired.isEmpty { try save { for copy in expired { copy.state = "expired"; copy.sentDocument = nil } } }
+        if !expired.isEmpty { try save { for copy in expired { copy.state = "expired"; copy.finishedAt = now; copy.sentDocument = nil } } }
         var attempted = 0
         var unavailableGrants: Set<String> = []
         for copy in pending where copy.state == "pending" && (copy.destinationAccount == account || (copy.destinationAccount == nil && copy.sourceAccount != account)) {
@@ -187,7 +200,7 @@ final class MeetingAccountCopies {
             return true
         }
         if copy.destinationAccount == nil {
-            didDefer(state.id, copy.sourceID)
+            if copy.expiresAt > Date() { didDefer(state.id, copy.sourceID) }
             return true
         }
         if state.deleted { try save { self.finish(copy, as: "unavailable") }; return true }

@@ -912,7 +912,9 @@ final class ClientAuthManager: @unchecked Sendable {
     var accessChoiceReason: String? { defaults.string(forKey: "managedAccessChoice") }
     var enrollmentDeviceID: String { deviceIDProvider() }
     var enrollmentDefaults: UserDefaults { defaults }
-    func chooseAnonymousAccess() { defaults.set("continue", forKey: "managedAccessChoice") }
+    func chooseAnonymousAccess() {
+        if accessChoiceReason != "continueAfterReset" { defaults.set("continue", forKey: "managedAccessChoice") }
+    }
     func requireAccessChoice(reason: String = "awaitingChoice") { defaults.set(reason, forKey: "managedAccessChoice") }
     var canResetUnreadableCredentialByChoice: Bool {
         if accessChoiceReason == "deviceAlreadyEnrolled" { return true }
@@ -1859,7 +1861,7 @@ final class ClientAuthManager: @unchecked Sendable {
         }
     }
 
-    /// Resolve a lost attach reply using this exact key, without replacing its generation.
+    /// Resolve a lost attach reply with the same key/server generation; advance the local epoch to fence held work.
     func confirmCurrentAccount() async throws -> String {
         let epoch = credentialGeneration
         let tokens = try await grantChallenge()

@@ -522,6 +522,10 @@ extension AppState: CloudSyncHost {
     }
 
     func toggleMeetingCloudStorage(_ meeting: Meeting) {
+        guard !meetingBelongsToAnotherAccount(meeting) else {
+            meetingCloudFeedback = MeetingCloudFeedback(meetingID: meeting.id, message: "This meeting stays local here. Sign in to its account to change its cloud storage.")
+            return
+        }
         if currentMeeting?.id == meeting.id, privateModeEnabled, privateModeLocked { return }
         let excluded = !meeting.syncExcluded
         let hadCloudCopy = meetingMayHaveCloudCopy(meeting)
@@ -1047,6 +1051,20 @@ final class AccountCloudSwitchWriter {
 
 // MARK: Explicit account data review
 extension AppState {
+    nonisolated static func accountChangeFailure(_ error: Error) -> String {
+        guard let cloud = error as? CloudSyncError else { return error.localizedDescription }
+        switch cloud {
+        case .superseded: return "Your account or meeting selection changed. Open the review again."
+        case .offline: return "Connect to the internet to review this account change, then try again."
+        case .rateLimited: return "Too many copy requests. Keep your meetings here and try copying again tomorrow."
+        case .server(let code, _) where code == "copy_selection_changed":
+            return "Some selected meetings changed. Open the review and choose them again."
+        case .server(let code, _) where code == "copy_local_save_failed":
+            return "Your copy choices could not be saved. Try again before changing accounts."
+        default: return "Your account change could not be prepared. Your meetings stay on this device. Try again."
+        }
+    }
+
     var accountDataPolicy: AccountDataPolicy {
         if let refusal = accountDataPolicyRefusal { return refusal }
         return AccountDataPolicy(revision: usageInfo?.dataOwnershipPolicy,
@@ -1094,7 +1112,7 @@ extension AppState {
         }
         guard let context = modelContext, !meetingOwnership.blocked else { throw CloudSyncError.unavailable }
         let all = try context.fetch(FetchDescriptor<Meeting>())
-        let pending = Set(try meetingAccountCopies?.records().filter { $0.state == "pending" && $0.expiresAt > Date() }.map(\.sourceID) ?? [])
+        let pending = Set(try meetingAccountCopies?.records().filter { $0.state == "pending" && $0.expiresAt > Date() && $0.destinationAccount != nil }.map(\.sourceID) ?? [])
         let rows = all.filter { row in
             row.endTime != nil && !row.syncExcluded && row.cloudOriginRaw != "downloaded" &&
             (row.cloudAccountID == nil || row.cloudAccountID == account) && !pending.contains(row.id) && maySettleAccountCopy(row)
@@ -1113,18 +1131,25 @@ extension AppState {
         let review = choice.review
         guard review.account == clientAuthManager.status.accountID, review.credential == clientAuthManager.credentialGeneration,
               choice.selectedIDs.isSubset(of: Set(review.rows.map(\.id))), !meetingOwnership.blocked else { throw CloudSyncError.superseded }
-        if let pending = try meetingAccountCopies?.records().first(where: {
-            $0.state == "pending" && $0.expiresAt > Date() && $0.transferTargetHash == targetHash &&
-            $0.sourceAccount == review.account && $0.destinationAccount == nil
-        }) {
-            guard choice.selectedIDs.isEmpty else { throw CloudSyncError.server(code: "finish_pending_copy_first", status: 0) }
+        let unbound = try meetingAccountCopies?.records().filter {
+            $0.state == "pending" && $0.sourceAccount == review.account && $0.destinationAccount == nil
+        } ?? []
+        // Reuse only the exact selection explicitly confirmed again for this target.
+        let reusable = Dictionary(grouping: unbound, by: \.grantID).first { _, rows in
+            !choice.selectedIDs.isEmpty && Set(rows.map(\.sourceID)) == choice.selectedIDs &&
+            rows.allSatisfy { $0.transferTargetHash == targetHash && $0.expiresAt > Date() }
+        }?.key
+        try meetingAccountCopies?.withdrawUnbound(except: reusable)
+        if let reusable, let source = review.account {
+            try meetingAccountCopies?.validateSelection(ids: choice.selectedIDs, source: source, allowingGrant: reusable)
             guard meetingOwnership.checkpointDeparture() else { throw CloudSyncError.unavailable }
-            return AccountChangeAcknowledgement(grantID: pending.grantID)
+            return AccountChangeAcknowledgement(grantID: reusable)
         }
         guard meetingOwnership.checkpointDeparture() else { throw CloudSyncError.unavailable }
         guard !choice.selectedIDs.isEmpty else { return AccountChangeAcknowledgement() }
         guard review.canCopy, let source = review.account, let copies = meetingAccountCopies,
               let service = minitiAPIService else { throw CloudSyncError.unavailable }
+        try copies.validateSelection(ids: choice.selectedIDs, source: source)
         let folders = Dictionary(uniqueKeysWithValues: meetingFolders.active.map { ($0.id, $0) })
         let grant = try await service.mintMeetingExport(ids: choice.selectedIDs.sorted { $0.uuidString < $1.uuidString }, account: source, credential: review.credential)
         guard source == clientAuthManager.status.accountID, review.credential == clientAuthManager.credentialGeneration else { throw CloudSyncError.superseded }
@@ -1151,10 +1176,16 @@ extension AppState {
     }
 
     func finishAccountMeetingChange(_ acknowledgement: AccountChangeAcknowledgement?) throws {
-        if let grant = acknowledgement?.grantID, let account = clientAuthManager.status.accountID {
-            if try meetingAccountCopies?.records().first(where: { $0.grantID == grant })?.sourceAccount == account {
-                try meetingAccountCopies?.cancelUnbound(grant: grant)
-            } else { try meetingAccountCopies?.bind(grant: grant, destination: account) }
+        do {
+            if let grant = acknowledgement?.grantID, let account = clientAuthManager.status.accountID {
+                if try meetingAccountCopies?.records().first(where: { $0.grantID == grant })?.sourceAccount == account {
+                    try meetingAccountCopies?.cancelUnbound(grant: grant)
+                } else { try meetingAccountCopies?.bind(grant: grant, destination: account) }
+            }
+        } catch {
+            // Membership already changed. The durable unbound mapping and save retry recover
+            // the local copy state; reporting the transfer as failed would invite another move.
+            DebugLogger.shared.log(.app, "Account changed; local copy binding is waiting to retry", level: .warning)
         }
         accountDataPolicyRefusal = nil
         accountPolicyReviewRequired = false
@@ -1162,11 +1193,14 @@ extension AppState {
     }
 
     var accountCopyProgress: String? {
-        guard let rows = try? meetingAccountCopies?.records(), !rows.isEmpty else { return nil }
+        guard let stored = try? meetingAccountCopies?.records() else { return nil }
+        // Keep unresolved mappings for duplicate prevention, but retire their notice after 30 days.
+        let rows = stored.filter { $0.expiresAt > Date().addingTimeInterval(-30 * 86400) }
+        guard !rows.isEmpty else { return nil }
         let expired = rows.filter { ($0.state == "pending" || $0.state == "expired") && $0.expiresAt <= Date() }.count
         let pending = rows.filter { $0.state == "pending" && $0.expiresAt > Date() }.count
         let failed = rows.filter { ["too_large", "unavailable", "already_present"].contains($0.state) }.count
-        if pending > 0 { return "\(pending) meetings are waiting to copy. Copying needs Pro and Cloud on in the destination account. miniti copies up to 25 each minute; permission expires after seven days." }
+        if pending > 0 { return "\(pending) \(pending == 1 ? "meeting is" : "meetings are") waiting to copy. Copying needs Pro and Cloud on in the destination account. miniti copies up to 25 each minute; permission expires after seven days." }
         if expired + failed > 0 { return "\(expired + failed) meeting copies could not be confirmed. The originals stay on this device; any copies already accepted by the destination are kept." }
         return nil
     }

@@ -3609,3 +3609,94 @@ extension AccountMeetingReviewTests {
         }
     }
 }
+
+extension AccountMeetingReviewTests {
+    func testRetrySelectionCanBeReconfirmedChangedOrWithdrawnWithoutHiddenCopy() async throws {
+        StubURLProtocol.reset()
+        defer { StubURLProtocol.reset() }
+        let session = TestSupport.stubbedSession(), app = AppState()
+        let oldMode = app.appModeRaw
+        defer { app.appModeRaw = oldMode }
+        app.appModeRaw = AppMode.managed.rawValue
+        app.clientAuthManager = TestSupport.enrolledAuthManager(session: session)
+        app.minitiAPIService = MinitiAPIService(session: session, auth: app.clientAuthManager)
+        app.refreshClientAuthStatus()
+        let container = try TestSupport.makeInMemoryContainer()
+        app.modelContext = container.mainContext
+        let source = try XCTUnwrap(app.clientAuthStatus.accountID)
+        let row = Meeting(title: "Chosen again", endTime: Date())
+        row.cloudOriginRaw = "recorded_here"
+        container.mainContext.insert(row)
+        app.meetingOwnershipManifestForTesting = { CloudManifest(entries: [], latestSeq: 0) }
+        StubURLProtocol.script = { request in
+            if request.url?.path == "/api/auth/account/policy" {
+                return StubURLProtocol.json(200, #"{"data_ownership_policy":1,"meeting_ownership":{"revision":1,"ready":true},"integration_ownership":{"revision":1,"ready":true}}"#)
+            }
+            if request.url?.path == "/api/sync/export-grant" {
+                return StubURLProtocol.json(201, #"{"grant_id":"xgr_newlinkfixture0","expires_at":"2099-01-01T00:00:00Z"}"#)
+            }
+            return StubURLProtocol.json(402, #"{"error":"pro_required"}"#)
+        }
+        _ = try await app.makeAccountMeetingReview()
+        let copies = try XCTUnwrap(app.meetingAccountCopies)
+        try copies.prepare(ids: [row.id], source: source, grant: .init(id: "old", expiresAt: Date().addingTimeInterval(3600)), targetHash: "old-link")
+        let loaded = try await app.makeAccountMeetingReview()
+        let review = try XCTUnwrap(loaded)
+        XCTAssertEqual(review.rows.map(\.id), [row.id], "unbound choices remain selectable")
+        let same = try await app.prepareAccountMeetingChange(.init(review: review, selectedIDs: [row.id]), targetHash: "old-link")
+        XCTAssertEqual(same?.grantID, "old", "only an explicit identical selection reuses consent")
+        XCTAssertFalse(StubURLProtocol.requests.contains { $0.url?.path == "/api/sync/export-grant" })
+        let renewed = try await app.prepareAccountMeetingChange(.init(review: review, selectedIDs: [row.id]), targetHash: "new-link")
+        XCTAssertEqual(renewed?.grantID, "xgr_newlinkfixture0")
+        XCTAssertEqual(try copies.records().first { $0.grantID == "old" }?.state, "cancelled")
+        let leave = try await app.prepareAccountMeetingChange(.init(review: review, selectedIDs: []), targetHash: "new-link")
+        XCTAssertNil(leave?.grantID)
+        XCTAssertTrue(try copies.records().allSatisfy { $0.state == "cancelled" })
+        let fake = FakeMeetingCopyTransport()
+        try await copies.process(account: "C", credential: 1, transport: fake, isCurrent: { true }, maySend: { _ in true })
+        XCTAssertTrue(fake.documents.isEmpty, "withdrawn consent must not transmit to another account")
+    }
+
+    func testForeignStorageControlDoesNotChangeExclusionOrQueueSourceDeletion() throws {
+        let app = AppState(), container = try TestSupport.makeInMemoryContainer()
+        app.modelContext = container.mainContext
+        _ = app.meetingOwnership.observe(account: "B", latch: true)
+        let row = Meeting(title: "A's meeting", endTime: Date())
+        row.cloudAccountID = "A"; row.cloudRevision = 7; row.syncedAt = Date()
+        container.mainContext.insert(row); try container.mainContext.save()
+        app.toggleMeetingCloudStorage(row)
+        XCTAssertFalse(row.syncExcluded); XCTAssertEqual(row.cloudRevision, 7)
+        XCTAssertTrue(try container.mainContext.fetch(FetchDescriptor<MeetingTombstone>()).isEmpty)
+        XCTAssertNotNil(app.meetingCloudFeedback)
+    }
+
+    func testReviewErrorsUseActionableCopy() {
+        for error in [CloudSyncError.unavailable, .superseded, .rateLimited, .server(code: "copy_selection_changed", status: 0)] {
+            let message = AppState.accountChangeFailure(error)
+            XCTAssertFalse(message.contains("CloudSyncError")); XCTAssertFalse(message.contains("error 3"))
+            XCTAssertFalse(message.isEmpty)
+        }
+    }
+}
+
+extension MeetingAccountCopyTests {
+    func testExpiredUnboundMappingRetainsDuplicateFenceWithoutRepeatedReconcile() async throws {
+        let (host, copies, row, transport) = try fixture()
+        defer { withExtendedLifetime(host) {} }
+        let copy = try XCTUnwrap(copies.records().first)
+        copy.destinationAccount = nil
+        copy.expiresAt = Date().addingTimeInterval(-31 * 86400)
+        try copies.context.save()
+        var deferrals = 0
+        copies.didDefer = { _, _ in deferrals += 1 }
+        try await run(copies, transport)
+        let remote = CloudMeetingState(id: copy.destinationID, revision: 1, deleted: false, updatedAt: Date(), document: nil)
+        XCTAssertTrue(try copies.reconcile(remote, account: "B"))
+        XCTAssertEqual(deferrals, 0)
+        XCTAssertEqual(copy.state, "expired"); XCTAssertNotNil(copy.finishedAt)
+        XCTAssertTrue(transport.documents.isEmpty)
+        try await copies.process(account: "B", credential: 1, transport: transport, now: Date().addingTimeInterval(40 * 86400), isCurrent: { true }, maySend: { _ in true })
+        XCTAssertTrue(try copies.reconcile(remote, account: "B"))
+        XCTAssertEqual(row.cloudAccountID, "A"); XCTAssertEqual(deferrals, 0)
+    }
+}

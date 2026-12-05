@@ -12669,7 +12669,7 @@ final class AppState: ObservableObject {
             acknowledgement = try await prepareAccountMeetingChange(meetingChoice, targetHash: "create")
         } catch {
             consumeAccountPolicyRefusal(error)
-            managedEnrollmentError = error.localizedDescription
+            managedEnrollmentError = Self.accountChangeFailure(error)
             return false
         }
         if resetUnreadable {
@@ -12940,7 +12940,7 @@ final class AppState: ObservableObject {
         } catch {
             if await recoverAccountMeetingChange(acknowledgement, source: sourceAccount, error: error) { return true }
             consumeAccountPolicyRefusal(error)
-            managedEnrollmentError = error.localizedDescription
+            managedEnrollmentError = Self.accountChangeFailure(error)
             refreshClientAuthStatus()
             return false
         }
@@ -12985,7 +12985,7 @@ final class AppState: ObservableObject {
         } catch {
             if await recoverAccountMeetingChange(acknowledgement, source: sourceAccount, error: error) { return true }
             consumeAccountPolicyRefusal(error)
-            managedEnrollmentError = error.localizedDescription
+            managedEnrollmentError = Self.accountChangeFailure(error)
             refreshClientAuthStatus()
             return false
         }
@@ -13073,7 +13073,7 @@ final class AppState: ObservableObject {
             refreshClientAuthStatus()
             return key
         } catch {
-            managedEnrollmentError = error.localizedDescription
+            managedEnrollmentError = Self.accountChangeFailure(error)
             refreshClientAuthStatus()
             return nil
         }
@@ -13152,7 +13152,7 @@ final class AppState: ObservableObject {
         if offline {
             return "No connection. Signing out tells miniti's servers to forget this device, so it needs the network. Try again when you are online."
         }
-        return "Could not sign out: \(error.localizedDescription)"
+        return "Could not sign out: \(accountChangeFailure(error))"
     }
 
     /// Delete the anonymous account. Revokes every device; subscriptions are untouched.
@@ -13178,7 +13178,7 @@ final class AppState: ObservableObject {
             refreshClientAuthStatus()
             return true
         } catch {
-            managedEnrollmentError = error.localizedDescription
+            managedEnrollmentError = Self.accountChangeFailure(error)
             refreshClientAuthStatus()
             return false
         }
