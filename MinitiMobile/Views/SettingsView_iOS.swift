@@ -375,7 +375,7 @@ private struct SettingsDetailView_iOS: View {
                     }
                     .id("transcription.default")
                     
-                    Text("Transcription, insights, and coaching filler detection all adapt to this language. Can be overridden per meeting.")
+                    Text("Summaries use this language. Cloud transcription starts in Automatic. You can choose a fixed language before or during a call.")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                     

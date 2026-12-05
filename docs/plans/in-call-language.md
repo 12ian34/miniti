@@ -88,3 +88,8 @@ Performance evidence compares 3.11.0 with the candidate on the same fixtures/har
 ## Documentation and release
 
 The [surface register](../releases/3.12.0-planning-audit.md#surface-register) owns updates. Local research can proceed without deploying the ownership switch. Release must not advertise named mismatch detection or local Automatic until their gates pass. No version bump, provider request, production write or publication is authorized by this planning pass.
+
+
+## Release default decision — 2026-12-05
+
+After successfully testing managed Automatic, Ian selected Automatic as the default for every new cloud Deepgram call and authorized publication. Existing on-device transcription choices remain fixed and local. Local diarization with cloud transcription remains eligible. Explicit per-call fixed choices and resumed older meetings retain their mode; new-call defaults never change an active stream. Summary language stays concrete. This supersedes the earlier explicit-opt-in default, without enabling local Automatic or account/registry activation.

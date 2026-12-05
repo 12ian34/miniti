@@ -449,7 +449,7 @@ struct TranscriptionSettingsView: View {
                     validationMessage = nil
                 }
                 
-                Text("Transcription, insights, and filler detection all use this language. Changing the language updates the filler list below. Can be overridden per meeting before recording.")
+                Text("Summaries use this language. Cloud transcription starts in Automatic; this Mac uses the selected language. You can change transcription language during a call. Changing this setting also updates the filler list below.")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             }

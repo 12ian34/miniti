@@ -1,6 +1,6 @@
 - new: view your recording stats from home
 - new: change transcription language during a meeting without starting a new recording
-- new: Automatic transcribes mixed-language calls with cloud transcription
+- new: cloud transcription starts in Automatic and follows language changes during calls
 - improvement: home stats include Apple Watch recordings and only count your own questions and fillers
 - improvement: history search stays responsive while searching large libraries
 - improvement: finalized transcript is saved every five seconds during recording

@@ -5,7 +5,7 @@
 - new: (iOS) view your recording stats from home
 - new: (macOS) select a Coaching chart point to see its date and value
 - new: (macOS and iOS) change transcription language during a meeting without starting a new recording
-- new: (macOS and iOS) Automatic transcribes mixed-language calls with cloud transcription
+- new: (macOS and iOS) cloud transcription starts in Automatic and follows language changes during calls
 - improvement: (macOS and iOS) home stats include Apple Watch recordings and only count your own questions and fillers
 - improvement: (macOS) history search stays visible while you scroll
 - improvement: (macOS) drag the calendar divider to resize it

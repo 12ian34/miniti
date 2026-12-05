@@ -15,7 +15,7 @@ final class MeetingJourneyTests: XCTestCase {
     private var container: ModelContainer!
     private var session: URLSession!
     private var savedDefaults: [String: Any] = [:]
-    private let keys = ["appMode", "acceptedTermsVersion", "privateMode", "webhookURL", "autoExportMarkdown", "autoInferSpeakerNames", "deepgramApiKey"]
+    private let keys = ["appMode", "acceptedTermsVersion", "privateMode", "webhookURL", "autoExportMarkdown", "autoInferSpeakerNames", "deepgramApiKey", "onDeviceTranscription", "onDeviceDiarization", "defaultLanguage"]
 
     override func setUp() async throws {
         for key in keys { if let value = UserDefaults.standard.object(forKey: key) { savedDefaults[key] = value } }
@@ -274,6 +274,7 @@ final class MeetingJourneyTests: XCTestCase {
         relaunch.resumeInterruptedMeeting()
 
         XCTAssertEqual(relaunch.currentMeeting?.id, meeting.id)
+        XCTAssertEqual(relaunch.transcriptionModeRaw, "fixed", "Legacy interrupted calls never adopt the new-call default")
         XCTAssertEqual(relaunch.liveSegments.map(\.text), ["first thought", "second thought"])
         XCTAssertNil(relaunch.persistenceIssue)
         XCTAssertNotNil(meeting.endTime)
@@ -1601,6 +1602,7 @@ extension MeetingJourneyTests {
 
     func testRepeatedStartWhileGrantIsPendingDoesNotPoisonNextGrant() async throws {
         let state = makeState()
+        state.transcriptionModeRaw = "fixed" // This fixture holds the grant, not initial capability loading.
         state.managedEnrollmentTestResult = true
         state.onDeviceTranscriptionEnabled = false
         StubURLProtocol.script = nil
@@ -1623,6 +1625,7 @@ extension MeetingJourneyTests {
 
     func testDiscardWhileResumeGrantIsPendingCannotStartPhantomRecording() async throws {
         let state = makeState()
+        state.transcriptionModeRaw = "fixed" // This fixture holds the grant, not initial capability loading.
         state.managedEnrollmentTestResult = true
         state.onDeviceTranscriptionEnabled = false
         let meeting = Meeting(title: "Resume then discard", endTime: Date())
@@ -1819,6 +1822,67 @@ extension MeetingJourneyTests {
         XCTAssertEqual(state.meetingLanguage, "ru")
     }
 
+    func testCloudDefaultFollowsEngineAndRetainsExplicitLanguage() throws {
+        let state = makeState()
+        state.appModeRaw = AppMode.byok.rawValue
+        state.onDeviceTranscriptionEnabled = false
+        state.meetingLanguage = "ru"
+        XCTAssertTrue(state.automaticTranscription)
+        XCTAssertEqual(state.transcriptionLanguageSelection, "multi")
+        XCTAssertEqual(state.meetingLanguage, "ru", "Summary language remains concrete")
+        state.onDeviceTranscriptionEnabled = true
+        XCTAssertFalse(state.automaticTranscription)
+        XCTAssertEqual(state.transcriptionLanguageSelection, "ru")
+        state.requestTranscriptionLanguage("ru") // Same visible language still counts as an explicit choice.
+        state.onDeviceTranscriptionEnabled = false
+        XCTAssertFalse(state.automaticTranscription)
+        XCTAssertEqual(state.transcriptionLanguageSelection, "ru")
+        state.goHome()
+        XCTAssertTrue(state.automaticTranscription, "The next cloud call returns to Automatic")
+    }
+
+    func testManagedDefaultRequiresSupportedCapabilityAndLocalTranscriptionStaysFixed() throws {
+        let state = makeState()
+        state.onDeviceTranscriptionEnabled = false
+        XCTAssertFalse(state.automaticTranscription)
+        state.usageInfo = try JSONDecoder().decode(MinitiAPIService.UsageInfo.self, from: Data(#"{"tier":"free","minutes_used":0,"minutes_limit":500,"minutes_remaining":500,"resets_at":"2027-01-01T00:00:00Z","transcription_language_policy":1}"#.utf8))
+        XCTAssertTrue(state.automaticTranscription)
+        state.onDeviceTranscriptionEnabled = true
+        XCTAssertFalse(state.automaticTranscription)
+        state.onDeviceTranscriptionEnabled = false
+        XCTAssertTrue(state.automaticTranscription)
+    }
+
+    func testColdManagedStartDefaultsToAutomaticAndFreezesSessionLanguage() async throws {
+        let state = makeState()
+        state.managedEnrollmentTestResult = true
+        state.onDeviceTranscriptionEnabled = false
+        let service = try XCTUnwrap(state.deepgramService)
+        var socketURL: URL?
+        service.socketStarter = { socketURL = $0.originalRequest?.url }
+        let expires = ISO8601DateFormatter().string(from: Date().addingTimeInterval(3600))
+        StubURLProtocol.script = { request in
+            if request.url?.path == "/api/usage" {
+                return StubURLProtocol.json(200, #"{"tier":"free","minutes_used":0,"minutes_limit":500,"resets_at":"2027-01-01T00:00:00Z","transcription_language_policy":1}"#)
+            }
+            if request.url?.path == "/api/session" {
+                return StubURLProtocol.json(200, "{\"access_token\":\"synthetic\",\"token_type\":\"Bearer\",\"expires_at\":\"\(expires)\",\"expires_in\":3600,\"session_id\":\"sess_v2_abcdefghijklmnop\",\"accounting_version\":2,\"session_started_at\":\"2026-12-05T00:00:00Z\"}")
+            }
+            return StubURLProtocol.json(200, "{}")
+        }
+        XCTAssertTrue(state.startNewMeeting())
+        try await TestSupport.waitUntil { socketURL != nil }
+        let request = try XCTUnwrap(StubURLProtocol.requests.first { $0.url?.path == "/api/session" })
+        let body = try XCTUnwrap(JSONSerialization.jsonObject(with: TestSupport.bodyData(of: request)) as? [String: Any])
+        XCTAssertEqual(body["language"] as? String, "multi")
+        XCTAssertEqual(URLComponents(url: try XCTUnwrap(socketURL), resolvingAgainstBaseURL: false)?.queryItems?.first { $0.name == "language" }?.value, "multi")
+        XCTAssertEqual(state.currentMeeting?.transcriptionModeRaw, "automatic")
+        state.usageInfo = nil
+        XCTAssertTrue(state.automaticTranscription, "A status refresh cannot silently change an active stream")
+        state.stopRecording()
+        try await TestSupport.waitUntil { !state.isFinalizingMeeting }
+    }
+
     func testLanguageSelectionCannotRaceManagedStartOrResume() {
         let state = makeState()
         state.meetingLanguage = "en"
@@ -1840,7 +1904,7 @@ extension MeetingJourneyTests {
         state.deepgramApiKey = "synthetic"
         state.onDeviceTranscriptionEnabled = false
         state.meetingLanguage = "en"
-        state.requestTranscriptionLanguage("multi")
+        XCTAssertTrue(state.automaticTranscription, "Cloud BYOK defaults to Automatic without a menu selection")
         let service = try XCTUnwrap(state.deepgramService)
         var url: URL?
         service.socketStarter = { url = $0.originalRequest?.url }

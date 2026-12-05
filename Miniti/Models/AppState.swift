@@ -1699,10 +1699,24 @@ final class AppState: ObservableObject {
     }
     @AppStorage("captureSystemAudio") var captureSystemAudio: Bool = true
     @AppStorage("captureMicrophone") var captureMicrophone: Bool = true
-    @AppStorage("defaultLanguage") var defaultLanguage: String = TranscriptionLanguage.english.rawValue
+    @AppStorage("defaultLanguage") var defaultLanguage: String = TranscriptionLanguage.english.rawValue {
+        didSet {
+            if currentMeeting == nil, transcriptionModeRaw == nil { meetingLanguage = defaultLanguage }
+        }
+    }
     @Published var meetingLanguage: String = TranscriptionLanguage.english.rawValue
     @Published var transcriptionModeRaw: String?
-    var automaticTranscription: Bool { transcriptionModeRaw == "automatic" }
+    var automaticTranscription: Bool {
+        transcriptionModeRaw == "automatic" || (transcriptionModeRaw == nil && canUseAutomaticTranscription)
+    }
+
+    /// Resolve the new-call default once, before granting or sending audio. Existing
+    /// calls and explicit choices never change when capability/settings refresh.
+    private func resolveDefaultTranscriptionMode() {
+        guard transcriptionModeRaw == nil else { return }
+        transcriptionModeRaw = canUseAutomaticTranscription ? "automatic" : "fixed"
+        currentMeeting?.transcriptionModeRaw = transcriptionModeRaw
+    }
     var transcriptionLanguageSelection: String { automaticTranscription ? "multi" : meetingLanguage }
     var canUseAutomaticTranscription: Bool {
         !onDeviceTranscriptionEnabled && !sessionTranscribesOnDevice
@@ -1726,7 +1740,7 @@ final class AppState: ObservableObject {
 
     func requestTranscriptionLanguage(_ language: String) {
         guard language == "multi" || TranscriptionLanguage(rawValue: language) != nil,
-              canChangeTranscriptionLanguage, language != transcriptionLanguageSelection else { return }
+              canChangeTranscriptionLanguage, language != transcriptionLanguageSelection || transcriptionModeRaw == nil else { return }
         if language == "multi", !canUseAutomaticTranscription {
             recordingErrorMessage = "Automatic needs supported cloud transcription. Choose a language to continue."
             return
@@ -1748,7 +1762,7 @@ final class AppState: ObservableObject {
     }
 
     private func applyTranscriptionLanguage(_ language: String) {
-        guard language != transcriptionLanguageSelection else { return }
+        guard language != transcriptionLanguageSelection || transcriptionModeRaw == nil else { return }
         languageRequestRevision &+= 1
         languageTrouble.resetEvidence()
         languageTroubleSuggested = false
@@ -2660,6 +2674,7 @@ final class AppState: ObservableObject {
     
     init(diarizationService: OnDeviceDiarizationService? = nil) {
         self.onDeviceDiarization = diarizationService ?? OnDeviceDiarizationService()
+        meetingLanguage = defaultLanguage
         // One-time migration from legacy boolean acceptance storage.
         if acceptedTermsVersion == 0, legacyHasAcceptedTerms {
             acceptedTermsVersion = 1
@@ -8677,7 +8692,7 @@ final class AppState: ObservableObject {
         
         currentMeeting = interrupted
         meetingLanguage = interrupted.language
-        transcriptionModeRaw = interrupted.transcriptionModeRaw
+        transcriptionModeRaw = interrupted.transcriptionModeRaw ?? "fixed"
         
         // Reconstruct liveSegments from persisted TranscriptSegments
         liveSegments = interrupted.segments
@@ -9528,6 +9543,7 @@ final class AppState: ObservableObject {
             finishRecordingDiagnostics(failed: true)
             return
         }
+        resolveDefaultTranscriptionMode()
         if automaticTranscription, !canUseAutomaticTranscription {
             recordingErrorMessage = "Automatic transcription is not available with the current service or on-device engine. Choose a language to continue."
             finishRecordingDiagnostics(failed: true)
@@ -9775,7 +9791,14 @@ final class AppState: ObservableObject {
             return
         }
 
+        // A cold launch may start before its first usage response. Ask once before
+        // resolving the default; older/unavailable capabilities keep fixed language.
+        if transcriptionModeRaw == nil, usageInfo == nil {
+            await refreshUsage()
+            guard stillCurrent() else { return }
+        }
         guard stillCurrent(), checkCaptureAvailable() else { return }
+        resolveDefaultTranscriptionMode()
         if managedRecordingID == nil { managedRecordingID = UUID() }
         let obtained = await refreshManagedDeepgramCredential(trigger: "start")
         guard stillCurrent() else { return }
