@@ -2730,6 +2730,26 @@ final class AccountJourneys: XCTestCase {
         XCTAssertTrue(app.buttons["account.continueAnonymous"].exists)
     }
 
+    func testAccountDataReviewCancelAndLeaveAtLargeText() {
+        launch("accountData", largeText: true)
+        let anonymous = app.buttons["account.continueAnonymous"]
+        XCTAssertTrue(anonymous.waitForExistence(timeout: 10))
+        anonymous.clickOrTap()
+        let refusal = app.staticTexts.matching(NSPredicate(format: "label CONTAINS 'Review what stays' OR value CONTAINS 'Review what stays'")).firstMatch
+        XCTAssertTrue(refusal.waitForExistence(timeout: 10), app.debugDescription)
+        anonymous.clickOrTap()
+        let proceed = app.buttons["account.dataReview.continue"]
+        XCTAssertTrue(proceed.waitForExistence(timeout: 10), app.debugDescription)
+        captureAppScreen("Account data review before creating an account")
+        XCTAssertTrue(proceed.isHittable)
+        app.buttons["account.dataReview.cancel"].clickOrTap()
+        XCTAssertTrue(anonymous.waitForExistence(timeout: 5))
+        anonymous.clickOrTap()
+        XCTAssertTrue(proceed.waitForExistence(timeout: 10))
+        proceed.clickOrTap()
+        XCTAssertTrue(anonymous.waitForNonExistence(timeout: 15), app.debugDescription)
+    }
+
     func testEmailSignInCompletesThroughTheActualSheet() {
         launch()
         app.buttons["account.signIn"].clickOrTap()

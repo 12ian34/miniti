@@ -10,6 +10,10 @@ final class MeetingOwnershipState {
     /// Retained across credential clearing; never inferred from a sync revision.
     var eligibilityAccountID: String?
     var initializedAccountsJSON: String = "[]"
+    // Retain only the row boundary observed before activation, never accountless later rows.
+    var signedOutBoundaryAccount: String?
+    var signedOutBoundaryIDsJSON: String?
+    var signedOutTombstoneIDsJSON: String?
 
     init() {}
 
@@ -19,7 +23,7 @@ final class MeetingOwnershipState {
     }
 }
 
-struct DataOwnershipCapability: Decodable, Equatable {
+struct DataOwnershipCapability: Decodable, Equatable, Sendable {
     let revision: Int
     let ready: Bool
 }
@@ -66,21 +70,64 @@ final class MeetingOwnershipController {
         if changed || (latch && !state.policyLatched) { generation += 1 }
         do {
             let prior = state.observedAccountID
-            let rows = changed && (state.policyLatched || latch) && prior != nil
-                ? try context.fetch(FetchDescriptor<Meeting>()) : []
-            let tombstones = changed && (state.policyLatched || latch) && prior != nil
-                ? try context.fetch(FetchDescriptor<MeetingTombstone>()) : []
+            let captureBoundary = changed && prior != nil && account == nil && !state.policyLatched && !latch
+            let restoreBoundary = latch && !state.policyLatched && prior == nil && state.signedOutBoundaryAccount != nil
+            let needsRows = captureBoundary || restoreBoundary || (changed && (state.policyLatched || latch) && prior != nil)
+            let rows = needsRows ? try context.fetch(FetchDescriptor<Meeting>()) : []
+            let tombstones = needsRows ? try context.fetch(FetchDescriptor<MeetingTombstone>()) : []
+            func ids(_ json: String?) throws -> Set<UUID> {
+                guard !restoreBoundary || json != nil else { throw CloudSyncError.unavailable }
+                return Set(try JSONDecoder().decode([UUID].self, from: Data((json ?? "[]").utf8)))
+            }
+            let boundaryRows = try ids(state.signedOutBoundaryIDsJSON)
+            let boundaryTombstones = try ids(state.signedOutTombstoneIDsJSON)
             blocked = !commit {
-                if changed, state.policyLatched || latch, let prior {
-                    for row in rows where row.cloudAccountID == nil {
-                        row.cloudAccountID = prior
+                if captureBoundary {
+                    state.signedOutBoundaryAccount = prior
+                    state.signedOutBoundaryIDsJSON = String(data: (try? JSONEncoder().encode(rows.filter { $0.cloudAccountID == nil }.map(\.id))) ?? Data("[]".utf8), encoding: .utf8)
+                    state.signedOutTombstoneIDsJSON = String(data: (try? JSONEncoder().encode(tombstones.filter { $0.cloudAccountID == nil }.map(\.id))) ?? Data("[]".utf8), encoding: .utf8)
+                }
+                let owner = restoreBoundary ? state.signedOutBoundaryAccount : prior
+                if (changed && (state.policyLatched || latch) && prior != nil) || restoreBoundary, let owner {
+                    for row in rows where row.cloudAccountID == nil && (!restoreBoundary || boundaryRows.contains(row.id)) {
+                        row.cloudAccountID = owner
                         row.cloudOwnershipInitialized = true
                     }
-                    for tombstone in tombstones where tombstone.cloudAccountID == nil { tombstone.cloudAccountID = prior }
+                    for tombstone in tombstones where tombstone.cloudAccountID == nil && (!restoreBoundary || boundaryTombstones.contains(tombstone.id)) {
+                        tombstone.cloudAccountID = owner
+                    }
+                }
+                if restoreBoundary || (changed && account != nil) {
+                    state.signedOutBoundaryAccount = nil
+                    state.signedOutBoundaryIDsJSON = nil
+                    state.signedOutTombstoneIDsJSON = nil
                 }
                 state.policyLatched = state.policyLatched || latch
                 state.observedAccountID = account
                 if let account { state.eligibilityAccountID = account }
+            }
+            return !blocked
+        } catch { blocked = true; return false }
+    }
+
+    /// Save the source row boundary before clearing credentials or committing a transfer.
+    /// A failed network request may keep the same account; these stamps remain valid there.
+    func checkpointDeparture() -> Bool {
+        guard let context, let state, let commit else { return false }
+        guard let account = state.observedAccountID else { return !blocked }
+        do {
+            let rows = try context.fetch(FetchDescriptor<Meeting>()).filter { $0.cloudAccountID == nil }
+            let tombstones = try context.fetch(FetchDescriptor<MeetingTombstone>()).filter { $0.cloudAccountID == nil }
+            let rowIDs = String(data: try JSONEncoder().encode(rows.map(\.id)), encoding: .utf8)
+            let tombstoneIDs = String(data: try JSONEncoder().encode(tombstones.map(\.id)), encoding: .utf8)
+            blocked = !commit {
+                if state.policyLatched {
+                    for row in rows { row.cloudAccountID = account; row.cloudOwnershipInitialized = true }
+                    for tombstone in tombstones { tombstone.cloudAccountID = account }
+                }
+                state.signedOutBoundaryAccount = account
+                state.signedOutBoundaryIDsJSON = rowIDs
+                state.signedOutTombstoneIDsJSON = tombstoneIDs
             }
             return !blocked
         } catch { blocked = true; return false }
@@ -142,6 +189,7 @@ final class MeetingAccountCopy {
     var sourceAccount: String
     var destinationAccount: String?
     var grantID: String
+    var transferTargetHash: String?
     var expiresAt: Date
     var state: String = "pending"
     var sentFingerprint: String?
@@ -157,4 +205,44 @@ final class MeetingAccountCopy {
         self.grantID = grantID
         self.expiresAt = expiresAt
     }
+}
+
+struct AccountDataPolicy: Decodable, Equatable, Sendable {
+    var revision: Int?
+    var meeting: DataOwnershipCapability?
+    var integration: DataOwnershipCapability?
+    var ready: Bool { revision == 1 && meeting == .init(revision: 1, ready: true) && integration == .init(revision: 1, ready: true) }
+    enum CodingKeys: String, CodingKey {
+        case revision = "data_ownership_policy", meeting = "meeting_ownership", integration = "integration_ownership"
+    }
+}
+
+/// Created by explicit review; passed only to the reviewed account mutation, never token repair.
+struct AccountChangeAcknowledgement: Equatable, Sendable {
+    var grantID: String? = nil
+    func adding(to body: [String: Any]) -> [String: Any] {
+        var body = body
+        body["account_change_policy"] = 1
+        if let grantID { body["grant_id"] = grantID }
+        return body
+    }
+}
+
+struct AccountMeetingReview: Identifiable {
+    struct Row: Identifiable {
+        let id: UUID
+        let title: String
+        let recordedHere: Bool
+    }
+    let id = UUID()
+    let account: String?
+    let credential: Int
+    let rows: [Row]
+    let retainedCount: Int
+    let canCopy: Bool
+}
+
+struct AccountMeetingChoice {
+    let review: AccountMeetingReview
+    let selectedIDs: Set<UUID>
 }

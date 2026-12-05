@@ -22,7 +22,10 @@ struct MeetingCloudPrivacyStatus: View {
 
     var body: some View {
         VStack(alignment: .leading, spacing: 3) {
-            if meeting.syncExcluded {
+            if appState.meetingBelongsToAnotherAccount(meeting) {
+                Label("Local here; belongs to another account", systemImage: "icloud.slash")
+                Text("Sign in to its account to sync it or finish a pending removal.")
+            } else if meeting.syncExcluded {
                 if showsChoice { Label("Kept off the cloud", systemImage: "icloud.slash") }
                 if !pending.isEmpty, pause == nil || pending.contains(where: { $0.cloudRevision > 0 }) {
                     Text(MeetingCloudPrivacyPresentation.removalStatus(pause: pause, retrying: engine.isRetryingAfterFailure))
@@ -497,6 +500,7 @@ struct CloudSettingsSections: View {
 struct MeetingCloudStorageButton: View {
     @EnvironmentObject private var appState: AppState
     @Bindable var meeting: Meeting
+    private var localHere: Bool { meeting.syncExcluded || appState.meetingBelongsToAnotherAccount(meeting) }
     private var locked: Bool {
         appState.currentMeeting?.id == meeting.id && appState.privateModeEnabled && appState.privateModeLocked
     }
@@ -509,12 +513,12 @@ struct MeetingCloudStorageButton: View {
             Button { appState.toggleMeetingCloudStorage(meeting) } label: {
                 // Toolbars reduce a Label to its icon; Cloud and Local need the word.
                 HStack(spacing: 5) {
-                    Image(systemName: meeting.syncExcluded ? "icloud.slash" : "icloud")
-                    Text(meeting.syncExcluded ? "Local" : "Cloud")
+                    Image(systemName: localHere ? "icloud.slash" : "icloud")
+                    Text(localHere ? "Local" : "Cloud")
                 }
             }
             .disabled(locked)
-            .accessibilityLabel(meeting.syncExcluded ? "Local, keep this meeting off the cloud" : "Cloud, save this meeting to the cloud")
+            .accessibilityLabel(localHere ? "Local, keep this meeting off the cloud" : "Cloud, save this meeting to the cloud")
             .accessibilityHint(locked ? "Private mode keeps this recording local." : "Changes cloud storage for this meeting only. Transcription, AI and exports still use your settings.")
         } else {
             labelledControl
@@ -523,21 +527,21 @@ struct MeetingCloudStorageButton: View {
 
     private var labelledControl: some View {
         Button { appState.toggleMeetingCloudStorage(meeting) } label: {
-            MinitiControlLabel(role: .primary, isEmphasized: !meeting.syncExcluded && appState.cloudPauseReason == nil) {
+            MinitiControlLabel(role: .primary, isEmphasized: !localHere && appState.cloudPauseReason == nil) {
                 HStack(spacing: 6) {
-                    Image(systemName: meeting.syncExcluded ? "icloud.slash" : "icloud")
+                    Image(systemName: localHere ? "icloud.slash" : "icloud")
                         .font(.system(size: 11, weight: .medium))
-                    Text(meeting.syncExcluded ? "Local" : "Cloud")
+                    Text(localHere ? "Local" : "Cloud")
                         .font(.system(size: 11, weight: .medium))
                         .lineLimit(1)
                 }
-                .opacity(meeting.syncExcluded ? 0.65 : 1)
+                .opacity(localHere ? 0.65 : 1)
             }
         }
         .buttonStyle(.plain)
         .fixedSize()
         .disabled(locked)
-        .accessibilityLabel(meeting.syncExcluded ? "Local, keep this meeting off the cloud" : "Cloud, save this meeting to the cloud")
+        .accessibilityLabel(localHere ? "Local, keep this meeting off the cloud" : "Cloud, save this meeting to the cloud")
         .accessibilityHint(locked ? "Private mode keeps this recording local." : "Changes cloud storage for this meeting only. Transcription, AI and exports still use your settings.")
         .help(locked ? "Private mode keeps this recording off the cloud." : "Cloud storage for this meeting. Transcription, AI and exports still follow your settings.")
     }

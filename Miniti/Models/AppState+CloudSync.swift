@@ -1,4 +1,5 @@
 import Foundation
+import CryptoKit
 import SwiftData
 
 enum CloudExclusionPolicy {
@@ -516,6 +517,10 @@ extension AppState: CloudSyncHost {
         return saved
     }
 
+    func meetingBelongsToAnotherAccount(_ meeting: Meeting) -> Bool {
+        cloudOwnershipActive && meeting.cloudAccountID != nil && meeting.cloudAccountID != clientAuthManager.status.accountID
+    }
+
     func toggleMeetingCloudStorage(_ meeting: Meeting) {
         if currentMeeting?.id == meeting.id, privateModeEnabled, privateModeLocked { return }
         let excluded = !meeting.syncExcluded
@@ -524,6 +529,8 @@ extension AppState: CloudSyncHost {
         let message: String
         if !saved {
             message = "This change could not be saved. Try again."
+        } else if meetingBelongsToAnotherAccount(meeting) {
+            message = "This meeting stays local on this device. Sign in to its account to sync it or finish a pending removal."
         } else if excluded {
             message = hadCloudCopy
                 ? "This meeting won't be synced to your cloud. Cloud copy removal is pending."
@@ -641,34 +648,41 @@ extension AppState {
 
     /// The link was approved on the web: join that account. An enrolled device moves (keeps
     /// its meetings, usage and integrations); an unenrolled one restores into it.
-    func joinAccount(approvedLinkID: String) async -> Bool {
+    func joinAccount(approvedLinkID: String, meetingChoice: AccountMeetingChoice? = nil) async -> Bool {
         guard !ScreenshotMode.isActive else { return true }
         guard await beginManagedAccountTransition(allowCredentialRepair: true) else { return false }
         defer { accountTransitionInFlight = false }
         managedEnrollmentError = nil
         let manager = clientAuthManager
         let keyWasUnusable = manager.credentialState == .keyUnusable
+        var acknowledgement: AccountChangeAcknowledgement?
+        let sourceAccount = manager.status.accountID
         do {
+            if meetingChoice != nil || accountPolicyReviewRequired || !manager.keyNeedsReauthentication {
+                acknowledgement = try await prepareAccountMeetingChange(meetingChoice, targetHash: Self.accountTransferTarget(approvedLinkID))
+            }
             if manager.keyNeedsReauthentication {
                 // The stored key failed: prove the link with a fresh key through restore, and
                 // keep the old credential until the server accepts the new one.
                 isEnrollingManagedDevice = true
                 defer { isEnrollingManagedDevice = false }
-                try await manager.reauthenticate(loginLinkID: approvedLinkID, label: Self.managedDeviceLabel)
+                try await manager.reauthenticate(loginLinkID: approvedLinkID, label: Self.managedDeviceLabel, acknowledgement: acknowledgement)
             } else if manager.isEnrolled {
-                _ = try await manager.attachToAccount(loginLinkID: approvedLinkID)
+                _ = try await manager.attachToAccount(loginLinkID: approvedLinkID, acknowledgement: acknowledgement)
             } else {
                 isEnrollingManagedDevice = true
                 defer { isEnrollingManagedDevice = false }
                 manager.discardDraft()
-                try await manager.restoreAccount(loginLinkID: approvedLinkID, label: Self.managedDeviceLabel)
+                try await manager.restoreAccount(loginLinkID: approvedLinkID, label: Self.managedDeviceLabel, acknowledgement: acknowledgement)
             }
-            cloudSync.resetBookkeeping()
+            try finishAccountMeetingChange(acknowledgement)
             refreshClientAuthStatus()
             await loadManagedDevices()
             if appMode == .managed { await refreshUsage() }
             return true
         } catch {
+            if await recoverAccountMeetingChange(acknowledgement, source: sourceAccount, error: error) { return true }
+            consumeAccountPolicyRefusal(error)
             // Includes the A2d case: the approved email belongs to another account while this
             // installation is still active on its own. Say so; keep the credential.
             let (message, code) = Self.joinFailure(for: error, keyWasUnusable: keyWasUnusable)
@@ -1028,5 +1042,132 @@ final class AccountCloudSwitchWriter {
             }
         }
         sending = nil
+    }
+}
+
+// MARK: Explicit account data review
+extension AppState {
+    var accountDataPolicy: AccountDataPolicy {
+        if let refusal = accountDataPolicyRefusal { return refusal }
+        return AccountDataPolicy(revision: usageInfo?.dataOwnershipPolicy,
+                                 meeting: usageInfo?.meetingOwnership,
+                                 integration: usageInfo?.integrationOwnership)
+    }
+
+    func consumeAccountPolicyRefusal(_ error: Error) {
+        guard case ClientAuthError.accountDataPolicy(let policy) = error else { return }
+        accountDataPolicyRefusal = policy
+        accountPolicyReviewRequired = true
+        _ = meetingOwnership.observe(account: clientAuthManager.status.accountID, latch: policy.revision != nil)
+        objectWillChange.send()
+    }
+
+    func makeAccountMeetingReview() async throws -> AccountMeetingReview? {
+        meetingAccountCopies?.retryCommit()
+        guard meetingAccountCopies?.blocked != true else { throw CloudSyncError.unavailable }
+        // A first enrollment has no source account to review; the server still guards reused IDs.
+        if !cloudOwnershipActive && meetingOwnership.state?.eligibilityAccountID == nil { return nil }
+        let startingAccount = clientAuthManager.status.accountID
+        let startingCredential = clientAuthManager.credentialGeneration
+        do {
+            let policy = try await clientAuthManager.readAccountDataPolicy()
+            guard startingAccount == clientAuthManager.status.accountID, startingCredential == clientAuthManager.credentialGeneration else { throw CloudSyncError.superseded }
+            accountDataPolicyRefusal = policy
+            _ = meetingOwnership.observe(account: startingAccount, latch: policy.revision != nil)
+        } catch ClientAuthError.server(_, let status) where status == 404 && !cloudOwnershipActive {
+            // Additive route absent on the released backend: preserve pre-activation behavior.
+        }
+        refreshMeetingOwnership()
+        guard cloudOwnershipActive else { return nil }
+        if let revision = accountDataPolicy.revision, revision != 1 { throw ClientAuthError.updateRequired }
+        guard accountDataPolicy.ready else { throw ClientAuthError.accountDataPolicy(accountDataPolicy) }
+        let account = clientAuthManager.status.accountID
+        let credential = clientAuthManager.credentialGeneration
+        if let task = meetingOwnershipRefreshTask { await task.value }
+        if let account, !meetingOwnership.ready(for: account) {
+            guard let service = minitiAPIService,
+                  await meetingOwnership.initialize(account: account, stillAuthorized: {
+                      self.clientAuthManager.status.accountID == account && self.clientAuthManager.credentialGeneration == credential
+                  }, manifest: { try await service.manifest() }) else {
+                throw CloudSyncError.unavailable
+            }
+        }
+        guard let context = modelContext, !meetingOwnership.blocked else { throw CloudSyncError.unavailable }
+        let all = try context.fetch(FetchDescriptor<Meeting>())
+        let pending = Set(try meetingAccountCopies?.records().filter { $0.state == "pending" && $0.expiresAt > Date() }.map(\.sourceID) ?? [])
+        let rows = all.filter { row in
+            row.endTime != nil && !row.syncExcluded && row.cloudOriginRaw != "downloaded" &&
+            (row.cloudAccountID == nil || row.cloudAccountID == account) && !pending.contains(row.id) && maySettleAccountCopy(row)
+        }.sorted { $0.startTime > $1.startTime }.map {
+            AccountMeetingReview.Row(id: $0.id, title: $0.title, recordedHere: $0.cloudOriginRaw == "recorded_here")
+        }
+        return AccountMeetingReview(account: account, credential: credential, rows: rows,
+                                    retainedCount: all.count, canCopy: account != nil && clientAuthManager.isEnrolled && !clientAuthManager.keyNeedsReauthentication)
+    }
+
+    /// Validation precedes minting; persisted consent precedes membership mutation.
+    func prepareAccountMeetingChange(_ choice: AccountMeetingChoice?, targetHash: String) async throws -> AccountChangeAcknowledgement? {
+        guard cloudOwnershipActive else { return nil }
+        guard meetingAccountCopies?.blocked != true else { throw CloudSyncError.unavailable }
+        guard accountDataPolicy.ready, let choice else { throw ClientAuthError.accountDataPolicy(accountDataPolicy) }
+        let review = choice.review
+        guard review.account == clientAuthManager.status.accountID, review.credential == clientAuthManager.credentialGeneration,
+              choice.selectedIDs.isSubset(of: Set(review.rows.map(\.id))), !meetingOwnership.blocked else { throw CloudSyncError.superseded }
+        if let pending = try meetingAccountCopies?.records().first(where: {
+            $0.state == "pending" && $0.expiresAt > Date() && $0.transferTargetHash == targetHash &&
+            $0.sourceAccount == review.account && $0.destinationAccount == nil
+        }) {
+            guard choice.selectedIDs.isEmpty else { throw CloudSyncError.server(code: "finish_pending_copy_first", status: 0) }
+            guard meetingOwnership.checkpointDeparture() else { throw CloudSyncError.unavailable }
+            return AccountChangeAcknowledgement(grantID: pending.grantID)
+        }
+        guard meetingOwnership.checkpointDeparture() else { throw CloudSyncError.unavailable }
+        guard !choice.selectedIDs.isEmpty else { return AccountChangeAcknowledgement() }
+        guard review.canCopy, let source = review.account, let copies = meetingAccountCopies,
+              let service = minitiAPIService else { throw CloudSyncError.unavailable }
+        let folders = Dictionary(uniqueKeysWithValues: meetingFolders.active.map { ($0.id, $0) })
+        let grant = try await service.mintMeetingExport(ids: choice.selectedIDs.sorted { $0.uuidString < $1.uuidString }, account: source, credential: review.credential)
+        guard source == clientAuthManager.status.accountID, review.credential == clientAuthManager.credentialGeneration else { throw CloudSyncError.superseded }
+        try copies.prepare(ids: choice.selectedIDs, source: source, grant: grant, folders: folders, targetHash: targetHash)
+        return AccountChangeAcknowledgement(grantID: grant.id)
+    }
+
+    static func accountTransferTarget(_ value: String) -> String {
+        SHA256.hash(data: Data(value.utf8)).map { String(format: "%02x", $0) }.joined()
+    }
+
+    func recoverAccountMeetingChange(_ acknowledgement: AccountChangeAcknowledgement?, source: String?, error: Error) async -> Bool {
+        guard acknowledgement != nil, let source else { return false }
+        // Never reinterpret an explicit refusal as success; only a lost transport reply.
+        guard case ClientAuthError.network = error else { return false }
+        do {
+            let account = try await clientAuthManager.confirmCurrentAccount()
+            guard account != source else { return false }
+            try finishAccountMeetingChange(acknowledgement)
+            refreshClientAuthStatus()
+            if appMode == .managed { await refreshUsage() }
+            return true
+        } catch { return false }
+    }
+
+    func finishAccountMeetingChange(_ acknowledgement: AccountChangeAcknowledgement?) throws {
+        if let grant = acknowledgement?.grantID, let account = clientAuthManager.status.accountID {
+            if try meetingAccountCopies?.records().first(where: { $0.grantID == grant })?.sourceAccount == account {
+                try meetingAccountCopies?.cancelUnbound(grant: grant)
+            } else { try meetingAccountCopies?.bind(grant: grant, destination: account) }
+        }
+        accountDataPolicyRefusal = nil
+        accountPolicyReviewRequired = false
+        cloudSync.resetBookkeeping()
+    }
+
+    var accountCopyProgress: String? {
+        guard let rows = try? meetingAccountCopies?.records(), !rows.isEmpty else { return nil }
+        let expired = rows.filter { ($0.state == "pending" || $0.state == "expired") && $0.expiresAt <= Date() }.count
+        let pending = rows.filter { $0.state == "pending" && $0.expiresAt > Date() }.count
+        let failed = rows.filter { ["too_large", "unavailable", "already_present"].contains($0.state) }.count
+        if pending > 0 { return "\(pending) meetings are waiting to copy. Copying needs Pro and Cloud on in the destination account. miniti copies up to 25 each minute; permission expires after seven days." }
+        if expired + failed > 0 { return "\(expired + failed) meeting copies could not be confirmed. The originals stay on this device; any copies already accepted by the destination are kept." }
+        return nil
     }
 }

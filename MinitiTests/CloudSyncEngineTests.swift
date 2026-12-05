@@ -2980,6 +2980,55 @@ final class MeetingOwnershipTests: XCTestCase {
         XCTAssertFalse(ownership.allows(tombstone, account: "B"))
     }
 
+    func testDepartureCheckpointFailsClosedBeforeCredentialsCanClear() throws {
+        let (host, ownership) = try setup()
+        let previous = row(host)
+        _ = ownership.observe(account: "A", latch: true)
+        host.commitFails = true
+        XCTAssertFalse(ownership.checkpointDeparture())
+        XCTAssertTrue(ownership.blocked)
+        XCTAssertEqual(ownership.state?.observedAccountID, "A")
+        host.commitFails = false
+        XCTAssertTrue(ownership.checkpointDeparture())
+        XCTAssertEqual(previous.cloudAccountID, "A")
+        XCTAssertEqual(ownership.state?.observedAccountID, "A", "a failed server transfer can stay on A")
+    }
+
+    func testActivationAfterLegacySignOutStampsOnlyTheRetainedBoundary() async throws {
+        let (host, ownership) = try setup()
+        let previous = row(host)
+        let tombstone = MeetingTombstone(id: UUID(), cloudRevision: 2)
+        host.context.insert(tombstone)
+        _ = ownership.observe(account: "A")
+        _ = ownership.observe(account: nil)
+        XCTAssertNil(previous.cloudAccountID, "legacy behavior remains until activation")
+        let accountless = row(host)
+        // Simulate a signed-out refusal arriving on a new controller after restart.
+        let reopened = MeetingOwnershipController()
+        reopened.configure(context: host.context) { mutate in host.cloudCommit(mutate) }
+        XCTAssertTrue(reopened.observe(account: nil, latch: true))
+        XCTAssertEqual(previous.cloudAccountID, "A")
+        XCTAssertEqual(tombstone.cloudAccountID, "A")
+        XCTAssertNil(accountless.cloudAccountID)
+        _ = reopened.observe(account: "B")
+        let initialized = await initialize(reopened, account: "B")
+        XCTAssertTrue(initialized)
+        XCTAssertFalse(reopened.allows(previous, account: "B"))
+        XCTAssertTrue(reopened.allows(accountless, account: "B"))
+    }
+
+    func testLegacyReenrollmentBeforeActivationClearsTheOldSignedOutBoundary() async throws {
+        let (host, ownership) = try setup()
+        let previous = row(host)
+        _ = ownership.observe(account: "A")
+        _ = ownership.observe(account: nil)
+        _ = ownership.observe(account: "B")
+        _ = ownership.observe(account: "B", latch: true)
+        let initialized = await initialize(ownership, account: "B", ids: [previous.id])
+        XCTAssertTrue(initialized)
+        XCTAssertEqual(previous.cloudAccountID, "B", "3.11 pre-activation follow-device behavior")
+    }
+
     func testDefinitiveNoCloudInitializesButOfflineAndOldCredentialDoNot() async throws {
         for refusal in [CloudSyncError.proRequired, .notAvailableYet, .requiresManaged] {
             let (host, ownership) = try setup()
@@ -3313,12 +3362,14 @@ final class MeetingAccountCopyTests: XCTestCase {
         var excludedIDs: Set<UUID> = []
         for i in 0..<30 {
             let row = Meeting(title: "Private \(i)", endTime: Date())
-            row.syncExcluded = true; row.cloudAccountID = "A"
+            row.cloudAccountID = "A"
             host.context.insert(row); excludedIDs.insert(row.id)
         }
         try host.context.save()
         try copies.prepare(ids: excludedIDs, source: "A", grant: .init(id: "private-grant", expiresAt: Date().addingTimeInterval(3600)))
         try copies.bind(grant: "private-grant", destination: "B")
+        for row in try host.context.fetch(FetchDescriptor<Meeting>()) where excludedIDs.contains(row.id) { row.syncExcluded = true }
+        try host.context.save()
         try await run(copies, transport)
         XCTAssertEqual(transport.calls.count, 1)
         XCTAssertEqual(active.cloudAccountID, "B")
@@ -3428,6 +3479,23 @@ final class MeetingAccountCopyTests: XCTestCase {
         XCTAssertNil(app.deliveryOutbox.item(id: webhookID)); XCTAssertNil(app.deliveryOutbox.item(id: crmID))
     }
 
+    func testUnboundMappingAfterAttachCrashDefersPullUntilServerConfirmsCopy() async throws {
+        let (host, copies, row, transport) = try fixture()
+        let pending = try XCTUnwrap(copies.records().first)
+        pending.destinationAccount = nil // crash before the local post-attach bind
+        try host.context.save()
+        var doc = MeetingSyncDocument.encode(row, segments: row.segments)
+        doc["id"] = pending.destinationID.uuidString.lowercased()
+        let state = CloudMeetingState(id: pending.destinationID, revision: 1, deleted: false, updatedAt: nil, document: doc)
+        let original = row.id
+        XCTAssertTrue(try copies.reconcile(state, account: "B"))
+        XCTAssertEqual(row.id, original, "a pull alone is not proof that this grant was bound")
+        try await run(copies, transport)
+        XCTAssertEqual(row.id, state.id)
+        XCTAssertEqual(pending.destinationAccount, "B")
+        XCTAssertEqual(try host.context.fetchCount(FetchDescriptor<Meeting>()), 1)
+    }
+
     func testFailedAcknowledgementSaveBlocksUntilDurableRetry() async throws {
         let (host, copies, row, transport) = try fixture()
         transport.onRequest = { host.commitFails = true }
@@ -3439,5 +3507,105 @@ final class MeetingAccountCopyTests: XCTestCase {
         XCTAssertEqual(row.cloudAccountID, "B")
         try await run(copies, transport)
         XCTAssertEqual(transport.calls.count, 1)
+    }
+}
+
+@MainActor
+final class AccountMeetingReviewTests: XCTestCase {
+    func testSignedOutPolicyReviewCannotAutomaticallyAcknowledgeAndPinsSelection() async throws {
+        StubURLProtocol.reset()
+        defer { StubURLProtocol.reset() }
+        let session = TestSupport.stubbedSession()
+        let app = AppState()
+        let oldMode = app.appModeRaw
+        defer { app.appModeRaw = oldMode }
+        app.appModeRaw = AppMode.managed.rawValue
+        app.clientAuthManager = TestSupport.enrolledAuthManager(session: session)
+        app.refreshClientAuthStatus()
+        let container = try TestSupport.makeInMemoryContainer()
+        app.modelContext = container.mainContext
+        let account = try XCTUnwrap(app.clientAuthStatus.accountID)
+        let known = Meeting(title: "Recorded"), unknown = Meeting(title: "Older"), downloaded = Meeting(title: "Downloaded")
+        for row in [known, unknown, downloaded] { row.endTime = Date(); container.mainContext.insert(row) }
+        known.cloudOriginRaw = "recorded_here"
+        downloaded.cloudOriginRaw = "downloaded"
+        app.meetingOwnershipManifestForTesting = { CloudManifest(entries: [], latestSeq: 0) }
+        app.minitiAPIService = MinitiAPIService(session: session, auth: app.clientAuthManager)
+        StubURLProtocol.script = { request in
+            if request.url?.path == "/api/auth/account/policy" {
+                return StubURLProtocol.json(200, #"{"data_ownership_policy":1,"meeting_ownership":{"revision":1,"ready":true},"integration_ownership":{"revision":1,"ready":true}}"#)
+            }
+            return StubURLProtocol.json(402, #"{"error":"pro_required"}"#)
+        }
+        let loadedReview = try await app.makeAccountMeetingReview()
+        let review = try XCTUnwrap(loadedReview)
+        XCTAssertEqual(Set(review.rows.map(\.id)), [known.id, unknown.id])
+        XCTAssertEqual(review.account, account)
+        XCTAssertTrue(review.rows.first(where: { $0.id == known.id })?.recordedHere == true)
+        do { _ = try await app.prepareAccountMeetingChange(nil, targetHash: "test"); XCTFail("review is required") }
+        catch ClientAuthError.accountDataPolicy { }
+        let choice = AccountMeetingChoice(review: review, selectedIDs: [])
+        let acknowledgement = try await app.prepareAccountMeetingChange(choice, targetHash: "test")
+        XCTAssertEqual(acknowledgement, AccountChangeAcknowledgement())
+        XCTAssertFalse(StubURLProtocol.requests.contains { $0.url?.path == "/api/sync/export-grant" })
+        do {
+            _ = try await app.prepareAccountMeetingChange(AccountMeetingChoice(review: review, selectedIDs: [downloaded.id]), targetHash: "test")
+            XCTFail("cannot add an unreviewed row")
+        } catch CloudSyncError.superseded { }
+        app.clientAuthManager = TestSupport.unenrolledAuthManager(session: session)
+        do { _ = try await app.prepareAccountMeetingChange(choice, targetHash: "test"); XCTFail("credential changed") }
+        catch CloudSyncError.superseded { }
+    }
+}
+
+extension AccountMeetingReviewTests {
+    func testReviewedCopyThroughAppStateMintsBeforeAttachAndRecoversLostReply() async throws {
+        for loseReply in [false, true] {
+            StubURLProtocol.reset()
+            let session = TestSupport.stubbedSession(), app = AppState()
+            let oldMode = app.appModeRaw
+            defer { app.appModeRaw = oldMode; StubURLProtocol.reset() }
+            app.appModeRaw = AppMode.managed.rawValue
+            app.clientAuthManager = TestSupport.enrolledAuthManager(session: session)
+            app.minitiAPIService = MinitiAPIService(session: session, auth: app.clientAuthManager)
+            app.refreshClientAuthStatus()
+            let source = try XCTUnwrap(app.clientAuthStatus.accountID)
+            let container = try TestSupport.makeInMemoryContainer()
+            app.modelContext = container.mainContext
+            app.meetingOwnershipManifestForTesting = { CloudManifest(entries: [], latestSeq: 0) }
+            let selected = Meeting(title: "Chosen", endTime: Date()), left = Meeting(title: "Left here", endTime: Date())
+            selected.cloudOriginRaw = "recorded_here"
+            container.mainContext.insert(selected); container.mainContext.insert(left)
+            let key = ClientAuthCrypto.generateRecoveryKey()
+            StubURLProtocol.script = { request in
+                switch request.url?.path {
+                case "/api/auth/account/policy":
+                    return StubURLProtocol.json(200, #"{"data_ownership_policy":1,"meeting_ownership":{"revision":1,"ready":true},"integration_ownership":{"revision":1,"ready":true}}"#)
+                case "/api/sync/export-grant":
+                    return StubURLProtocol.json(201, #"{"grant_id":"xgr_fixturefixture00","expires_at":"2099-01-01T00:00:00Z"}"#)
+                case "/api/auth/account/attach":
+                    // The mapping must already be durable before dispatching membership change.
+                    if loseReply { throw URLError(.networkConnectionLost) }
+                    return StubURLProtocol.json(200, #"{"access_token":"next","account_id":"B","moved":true}"#)
+                case "/api/auth/challenge": return StubURLProtocol.json(200, #"{"challenge_id":"probe","nonce":"nonce"}"#)
+                case "/api/auth/token": return StubURLProtocol.json(200, #"{"access_token":"next","account_id":"B"}"#)
+                case "/api/auth/account/devices": return StubURLProtocol.json(200, #"{"account_id":"B","device_cap":5,"devices":[]}"#)
+                case "/api/usage": return StubURLProtocol.json(200, #"{"minutes_used":0,"minutes_limit":500,"resets_at":"2099-01-01T00:00:00Z","tier":"free","account_owns":1,"data_ownership_policy":1,"meeting_ownership":{"revision":1,"ready":true},"integration_ownership":{"revision":1,"ready":true}}"#)
+                default: return StubURLProtocol.json(402, #"{"error":"pro_required"}"#)
+                }
+            }
+            let loaded = try await app.makeAccountMeetingReview()
+            let review = try XCTUnwrap(loaded)
+            let success = await app.attachManagedDevice(recoveryKey: key, meetingChoice: .init(review: review, selectedIDs: [selected.id]))
+            XCTAssertTrue(success, app.managedEnrollmentError ?? "failed")
+            XCTAssertEqual(app.clientAuthStatus.accountID, "B")
+            let copy = try XCTUnwrap(try app.meetingAccountCopies?.records().first)
+            XCTAssertEqual(copy.sourceID, selected.id); XCTAssertEqual(copy.destinationAccount, "B")
+            XCTAssertEqual(selected.cloudAccountID, source); XCTAssertEqual(left.cloudAccountID, source)
+            let paths = StubURLProtocol.requests.compactMap { $0.url?.path }
+            XCTAssertLessThan(try XCTUnwrap(paths.firstIndex(of: "/api/sync/export-grant")), try XCTUnwrap(paths.firstIndex(of: "/api/auth/account/attach")))
+            XCTAssertEqual(paths.filter { $0 == "/api/auth/account/attach" }.count, 1)
+            XCTAssertFalse(paths.contains("/api/auth/revoke"))
+        }
     }
 }

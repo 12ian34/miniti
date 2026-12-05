@@ -4479,3 +4479,27 @@ final class LockedCounter: @unchecked Sendable {
     func next() -> Int { lock.withLock { count += 1; return count } }
     var value: Int { lock.withLock { count } }
 }
+
+extension ClientAuthTests {
+    func testAccountPolicyRefusalCarriesReadinessAndOnlyExplicitRetryAddsAcknowledgement() async throws {
+        StubURLProtocol.reset()
+        defer { StubURLProtocol.reset() }
+        let manager = TestSupport.enrolledAuthManager(session: TestSupport.stubbedSession())
+        let key = ClientAuthCrypto.generateRecoveryKey()
+        StubURLProtocol.script = { request in
+            let body = self.requestBody(request)
+            if body["account_change_policy"] == nil {
+                return StubURLProtocol.json(409, #"{"error":"account_policy_changed","data_ownership_policy":1,"meeting_ownership":{"revision":1,"ready":true},"integration_ownership":{"revision":1,"ready":true}}"#)
+            }
+            XCTAssertEqual(body["account_change_policy"] as? Int, 1)
+            XCTAssertEqual(body["grant_id"] as? String, "xgr_reviewed")
+            XCTAssertNotNil(request.value(forHTTPHeaderField: "X-Request-Proof"))
+            return StubURLProtocol.json(200, #"{"access_token":"new","account_id":"B","moved":true}"#)
+        }
+        do { _ = try await manager.attachToAccount(recoveryKeyInput: key); XCTFail("no implicit consent") }
+        catch ClientAuthError.accountDataPolicy(let policy) { XCTAssertTrue(policy.ready) }
+        XCTAssertEqual(StubURLProtocol.requests.count, 1)
+        let moved = try await manager.attachToAccount(recoveryKeyInput: key, acknowledgement: .init(grantID: "xgr_reviewed"))
+        XCTAssertTrue(moved); XCTAssertEqual(manager.status.accountID, "B")
+    }
+}

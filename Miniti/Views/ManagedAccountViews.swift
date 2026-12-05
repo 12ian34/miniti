@@ -317,6 +317,7 @@ struct RestoreRecoveryKeySheet: View {
     @Environment(\.readingMetrics) private var readingMetrics
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @State private var input = ""
+    @State private var meetingReview: AccountMeetingReview?
     @State private var isRestoring = false
     @State private var error: String?
     var mode: Mode = .restore
@@ -331,7 +332,7 @@ struct RestoreRecoveryKeySheet: View {
         case .restore:
             return "Enter the key from your other device. It starts with M1 and has eight groups of four characters. This signs the device in to that account. A Pro purchase made on a Mac is restored separately with its license key."
         case .move:
-            return AccountChangeCopy.switchByRecoveryKey(appState.accountOwnership)
+            return appState.cloudOwnershipActive ? "Enter the recovery key of the account to switch to. You will review which meetings to copy before this device changes accounts." : AccountChangeCopy.switchByRecoveryKey(appState.accountOwnership)
         }
     }
 
@@ -356,6 +357,12 @@ struct RestoreRecoveryKeySheet: View {
             AccountUpdateRequiredSheet(title: title)
         } else {
             sheet
+                .minitiSheet(item: $meetingReview) { review in
+                    AccountMeetingReviewSheet(review: review) { choice in
+                        meetingReview = nil
+                        performRestore(choice: choice)
+                    }
+                }
         }
     }
 
@@ -457,9 +464,30 @@ struct RestoreRecoveryKeySheet: View {
         isRestoring = true
         error = nil
         Task { @MainActor in
+            do {
+                let sameAccount = ClientAuthCrypto.parseRecoveryKey(input) == appState.clientAuthManager.revealRecoveryKey().flatMap(ClientAuthCrypto.parseRecoveryKey)
+                if (sameAccount || appState.clientAuthManager.keyNeedsReauthentication) && !appState.accountPolicyReviewRequired {
+                    performRestore(choice: nil)
+                    return
+                }
+                if let review = try await appState.makeAccountMeetingReview() {
+                    meetingReview = review
+                    isRestoring = false
+                } else { performRestore(choice: nil) }
+            } catch {
+                self.error = error.localizedDescription
+                isRestoring = false
+            }
+        }
+    }
+
+    private func performRestore(choice: AccountMeetingChoice?) {
+        isRestoring = true
+        error = nil
+        Task { @MainActor in
             let ok = mode == .move
-                ? await appState.attachManagedDevice(recoveryKey: input)
-                : await appState.restoreManagedAccount(recoveryKey: input)
+                ? await appState.attachManagedDevice(recoveryKey: input, meetingChoice: choice)
+                : await appState.restoreManagedAccount(recoveryKey: input, meetingChoice: choice)
             isRestoring = false
             if ok {
                 onRestored?()
@@ -663,6 +691,8 @@ struct ManagedAccessChoiceCard: View {
     @State private var recovery = false
     @State private var confirmReset = false
     @State private var isContinuing = false
+    @State private var meetingReview: AccountMeetingReview?
+    @State private var reviewResetsUnreadable = false
 
     var body: some View {
         VStack(spacing: MinitiDesignSystem.Spacing.section) {
@@ -730,6 +760,12 @@ struct ManagedAccessChoiceCard: View {
             .environmentObject(appState)
             .preferredColorScheme(.dark)
         }
+        .minitiSheet(item: $meetingReview) { review in
+            AccountMeetingReviewSheet(review: review, allowCopy: false) { choice in
+                meetingReview = nil
+                continueAnonymously(resetUnreadable: reviewResetsUnreadable, choice: choice)
+            }
+        }
         .alert("Set up this device again?", isPresented: $confirmReset) {
             Button("Set up this device again", role: .destructive) {
                 continueAnonymously(resetUnreadable: true)
@@ -746,7 +782,7 @@ struct ManagedAccessChoiceCard: View {
             .accessibilityIdentifier("account.signIn")
         if appState.enrollmentRetryAt != nil && !appState.needsManagedAccessChoice {
             TimelineView(.periodic(from: .now, by: 1)) { context in
-                Button { Task { await appState.ensureManagedEnrollment(trigger: "settings") } } label: { accountAction("retry setup") }
+                Button { continueAnonymously() } label: { accountAction("retry setup") }
                     .accessibilityLabel("Retry setup")
                     .disabled(appState.isEnrollingManagedDevice || (appState.enrollmentRetryAt ?? .distantPast) > context.date)
                     .accessibilityIdentifier("account.retrySetup")
@@ -776,12 +812,21 @@ struct ManagedAccessChoiceCard: View {
         }
     }
 
-    private func continueAnonymously(resetUnreadable: Bool = false) {
+    private func continueAnonymously(resetUnreadable: Bool = false, choice: AccountMeetingChoice? = nil) {
         guard !isContinuing else { return }
         isContinuing = true
         Task {
             defer { isContinuing = false }
-            guard await appState.continueWithoutSigningIn(resetUnreadable: resetUnreadable) else { return }
+            if choice == nil {
+                do {
+                    if let review = try await appState.makeAccountMeetingReview() {
+                        reviewResetsUnreadable = resetUnreadable
+                        meetingReview = review
+                        return
+                    }
+                } catch { appState.managedEnrollmentError = error.localizedDescription; return }
+            }
+            guard await appState.continueWithoutSigningIn(resetUnreadable: resetUnreadable, meetingChoice: choice) else { return }
             if let onContinued { onContinued() }
             else { await appState.refreshUsage() }
         }
@@ -2539,6 +2584,9 @@ struct ManagedAccountDangerSection: View {
                         .foregroundStyle(ColorPalette.Status.error)
                         .fixedSize(horizontal: false, vertical: true)
                 }
+                if let progress = appState.accountCopyProgress {
+                    Text(progress).font(.caption).foregroundStyle(ColorPalette.Text.muted).fixedSize(horizontal: false, vertical: true)
+                }
                 HStack {
                     if model.accountActions.contains(.signOut) {
                         Button("Sign out this device") { isConfirmingSignOut = true }
@@ -2557,13 +2605,13 @@ struct ManagedAccountDangerSection: View {
                 Button("Sign out", role: .destructive) { signOut() }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text(model.signOutMessage)
+                Text(appState.cloudOwnershipActive ? "Meetings and connections stay with this account. Meetings on this device remain readable locally and will not upload to another account. Sign back in with your email or recovery key to use this account again." : model.signOutMessage)
             }
             .confirmationDialog("Delete this account?", isPresented: $isConfirmingDelete, titleVisibility: .visible) {
                 Button("Delete account", role: .destructive) { deleteAccount() }
                 Button("Cancel", role: .cancel) {}
             } message: {
-                Text("Every device loses access, and the email and recovery key stop working. This does not cancel a Pro subscription; manage that from the App Store or the Polar customer portal first. Meetings stored on your devices are not deleted.")
+                Text("Every device loses access, and the email and recovery key stop working. This does not cancel a Pro subscription; manage that from the App Store or the Polar customer portal first. Meetings stored on your devices are not deleted." + (appState.cloudOwnershipActive ? " They stay local and will not upload to another account." : ""))
             }
         }
     }
@@ -2791,6 +2839,7 @@ struct EmailSignInSheet: View {
     @Environment(\.dynamicTypeSize) private var dynamicTypeSize
     @FocusState private var emailFieldFocused: Bool
     @State private var email = ""
+    @State private var meetingReview: AccountMeetingReview?
     @State private var linkID: String?
     @State private var isWorking = false
     @State private var error: String?
@@ -2818,6 +2867,13 @@ struct EmailSignInSheet: View {
             AccountUpdateRequiredSheet(title: heading)
         } else {
             sheet
+                .minitiSheet(item: $meetingReview) { review in
+                    AccountMeetingReviewSheet(review: review) { choice in
+                        meetingReview = nil
+                        guard let id = linkID else { return }
+                        Task { @MainActor in await join(id, choice: choice) }
+                    }
+                }
         }
     }
 
@@ -2861,9 +2917,10 @@ struct EmailSignInSheet: View {
                 .font(.system(size: readingMetrics.dialogHeadingSize, weight: .semibold))
                 .foregroundStyle(ColorPalette.Text.primary)
                 .fixedSize(horizontal: false, vertical: true)
-            Text(mode == .move
-                 ? AccountChangeCopy.joinByEmail(appState.accountOwnership)
-                 : "Enter the email on your account. miniti sends it a link; open it anywhere and press Approve, and this device joins the account.")
+            Text(appState.cloudOwnershipActive
+                 ? "Approve the email link, then review what stays with this account before joining."
+                 : (mode == .move ? AccountChangeCopy.joinByEmail(appState.accountOwnership)
+                    : "Enter the email on your account. miniti sends it a link; open it anywhere and press Approve, and this device joins the account."))
                 .font(.system(size: readingMetrics.dialogBodySize))
                 .foregroundStyle(ColorPalette.Text.muted)
                 .fixedSize(horizontal: false, vertical: true)
@@ -2978,14 +3035,21 @@ struct EmailSignInSheet: View {
                     return
                 case .approved:
                     isWorking = true
-                    if await appState.joinAccount(approvedLinkID: id) {
-                        onJoined?()
-                        dismiss()
-                    } else {
-                        error = appState.managedEnrollmentError ?? "Could not join the account."
-                        canRetryLink = true
+                    if appState.clientAuthManager.keyNeedsReauthentication && !appState.accountPolicyReviewRequired {
+                        await join(id, choice: nil)
+                        return
                     }
-                    isWorking = false
+                    do {
+                        if let review = try await appState.makeAccountMeetingReview() {
+                            meetingReview = review
+                            canRetryLink = true
+                            isWorking = false
+                        } else { await join(id, choice: nil) }
+                    } catch {
+                        self.error = error.localizedDescription
+                        canRetryLink = true
+                        isWorking = false
+                    }
                     return
                 }
             }
@@ -2993,6 +3057,18 @@ struct EmailSignInSheet: View {
             canRetryLink = true
         }
     }
+    @MainActor private func join(_ id: String, choice: AccountMeetingChoice?) async {
+        isWorking = true
+        if await appState.joinAccount(approvedLinkID: id, meetingChoice: choice) {
+            onJoined?()
+            dismiss()
+        } else {
+            error = appState.managedEnrollmentError ?? "Could not join the account."
+            canRetryLink = true
+        }
+        isWorking = false
+    }
+
 }
 
 
@@ -3168,5 +3244,77 @@ enum HomeSetupAudioChoice: Hashable {
         case (true, true): self = .onThisMac
         default: self = .custom
         }
+    }
+}
+
+/// One review shared by email, recovery-key and fresh-account flows.
+struct AccountMeetingReviewSheet: View {
+    @EnvironmentObject private var appState: AppState
+    @Environment(\.dismiss) private var dismiss
+    @Environment(\.readingMetrics) private var readingMetrics
+    let review: AccountMeetingReview
+    var allowCopy = true
+    let continueWith: (AccountMeetingChoice) -> Void
+    @State private var copyRecorded = false
+    @State private var unknownIDs: Set<UUID> = []
+
+    private var selected: Set<UUID> {
+        (copyRecorded ? Set(review.rows.filter(\.recordedHere).map(\.id)) : []).union(unknownIDs)
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: MinitiDesignSystem.Spacing.section) {
+            Text("Change account")
+                .font(.system(size: readingMetrics.dialogHeadingSize, weight: .semibold))
+                .foregroundStyle(ColorPalette.Text.primary)
+            ScrollView {
+                VStack(alignment: .leading, spacing: MinitiDesignSystem.Spacing.standard) {
+                    Text("Meetings and calendar and CRM connections stay with their account. This device keeps its \(review.retainedCount) local meetings. They will not upload to another account automatically.")
+                    Text("Pro and minutes used also stay with the account you leave. Accounts are not merged.")
+                    if allowCopy && review.canCopy {
+                        Toggle("Copy \(review.rows.filter(\.recordedHere).count) meetings recorded here", isOn: $copyRecorded)
+                            .accessibilityIdentifier("account.dataReview.recorded")
+                        Text("Copies need Pro and Cloud on in the destination account. This does not turn Cloud on. Meetings set to Local and downloaded meetings are left here.")
+                        let unknown = review.rows.filter { !$0.recordedHere }
+                        if !unknown.isEmpty {
+                            Text("Older meetings have no confirmed origin. Select any you want to copy.")
+                            ForEach(unknown) { row in
+                                Toggle(row.title.isEmpty ? "Untitled meeting" : row.title, isOn: Binding(
+                                    get: { unknownIDs.contains(row.id) },
+                                    set: { if $0 { unknownIDs.insert(row.id) } else { unknownIDs.remove(row.id) } }
+                                ))
+                                .accessibilityIdentifier("account.dataReview.meeting.\(row.id)")
+                            }
+                        }
+                    } else {
+                        Text("Copy permission needs a working sign-in to the source account. Your retained meetings stay local.")
+                    }
+                    if let progress = appState.accountCopyProgress { Text(progress) }
+                }
+                .font(.system(size: readingMetrics.dialogBodySize))
+                .foregroundStyle(ColorPalette.Text.muted)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(maxWidth: .infinity, alignment: .leading)
+            }
+            ViewThatFits(in: .horizontal) {
+                HStack { cancel; Spacer(); proceed }
+                VStack(alignment: .leading) { proceed; cancel }
+            }
+        }
+        .padding(MinitiDesignSystem.Spacing.page)
+        #if os(macOS)
+        .frame(width: 480, height: 500)
+        #endif
+    }
+    private var cancel: some View {
+        Button("Cancel") { dismiss() }.keyboardShortcut(.cancelAction).minitiMinimumControlTarget().accessibilityIdentifier("account.dataReview.cancel")
+    }
+    private var proceed: some View {
+        Button(selected.isEmpty ? "Leave them and continue" : "Copy \(selected.count) and continue") {
+            continueWith(AccountMeetingChoice(review: review, selectedIDs: selected))
+        }
+        .keyboardShortcut(.defaultAction)
+        .minitiMinimumControlTarget()
+        .accessibilityIdentifier("account.dataReview.continue")
     }
 }

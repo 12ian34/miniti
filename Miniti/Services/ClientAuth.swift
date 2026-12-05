@@ -628,6 +628,7 @@ enum ClientAuthError: LocalizedError, Equatable {
     case keyUnavailable(String)
     /// The server no longer lets this version change accounts (any HTTP 426, 3.11.0).
     case updateRequired
+    case accountDataPolicy(AccountDataPolicy)
 
     static let updateRequiredMessage = "Update miniti to change accounts."
 
@@ -654,6 +655,8 @@ enum ClientAuthError: LocalizedError, Equatable {
             return "This device can no longer sign in with its saved key. Sign in by email or with your recovery key to keep it on its account."
             #endif
         case .keyUnavailable: return "miniti could not use its saved sign-in right now. Try again, or sign in again from Settings, Account."
+        case .accountDataPolicy(let policy):
+            return policy.ready ? "Review what stays with this account before continuing." : "Account changes are temporarily unavailable. Try again shortly."
         case .updateRequired: return Self.updateRequiredMessage
         }
     }
@@ -1099,10 +1102,10 @@ final class ClientAuthManager: @unchecked Sendable {
     /// the server has accepted the new key. An email or key for a different account is
     /// refused by the server (`device_already_enrolled`) because this installation is still
     /// active, and nothing changes locally.
-    func reauthenticate(loginLinkID: String, label: String? = nil) async throws {
+    func reauthenticate(loginLinkID: String, label: String? = nil, acknowledgement: AccountChangeAcknowledgement? = nil) async throws {
         let (recoveryKey, path, acknowledged, accountID, epoch) = try reauthenticationBasis()
         let key = InstallationKey.generate()
-        let tokens = try await enroll(path: "/auth/account/restore", key: key, recoveryKey: nil, loginLinkID: loginLinkID, label: label ?? deviceLabelProvider())
+        let tokens = try await enroll(path: "/auth/account/restore", key: key, recoveryKey: nil, loginLinkID: loginLinkID, label: label ?? deviceLabelProvider(), acknowledgement: acknowledgement)
         // The server may land a revoked installation in the link's account rather than the
         // one this credential names. The old recovery key proves the old account only, so
         // it stays solely when the account is the same; otherwise this is an ordinary switch
@@ -1113,11 +1116,11 @@ final class ClientAuthManager: @unchecked Sendable {
         emit("client_auth_key_repaired", level: .info, details: ["via": "email", "switched": sameAccount ? "no" : "yes"])
     }
 
-    func reauthenticate(recoveryKeyInput: String, label: String? = nil) async throws {
+    func reauthenticate(recoveryKeyInput: String, label: String? = nil, acknowledgement: AccountChangeAcknowledgement? = nil) async throws {
         guard let typed = ClientAuthCrypto.parseRecoveryKey(recoveryKeyInput) else { throw ClientAuthError.invalidRecoveryKey }
         let (_, path, _, _, epoch) = try reauthenticationBasis()
         let key = InstallationKey.generate()
-        let tokens = try await enroll(path: "/auth/account/restore", key: key, recoveryKey: typed, label: label ?? deviceLabelProvider())
+        let tokens = try await enroll(path: "/auth/account/restore", key: key, recoveryKey: typed, label: label ?? deviceLabelProvider(), acknowledgement: acknowledgement)
         try storeEnrollment(key: key, recoveryKey: typed, tokens: tokens, path: path, acknowledged: true, expectedEpoch: epoch)
         DebugLogger.shared.log(.app, "Device auth: installation re-authenticated with a recovery key and a fresh key")
         emit("client_auth_key_repaired", level: .info, details: ["via": "recovery_key"])
@@ -1421,6 +1424,10 @@ final class ClientAuthManager: @unchecked Sendable {
     private func mapError(status: Int, data: Data) -> ClientAuthError {
         let body = try? JSONDecoder().decode(ErrorBody.self, from: data)
         let code = body?.error ?? ""
+        if ["account_policy_changed", "account_policy_unavailable"].contains(code),
+           let policy = try? JSONDecoder().decode(AccountDataPolicy.self, from: data) {
+            return .accountDataPolicy(policy)
+        }
         switch (status, code) {
         case (409, "device_cap_reached"): return .deviceCapReached(body?.deviceCap ?? 5)
         case (409, "subscription_conflict"): return .subscriptionConflict
@@ -1493,7 +1500,7 @@ final class ClientAuthManager: @unchecked Sendable {
         try await postPublic("/auth/challenge", body: ["device_id": deviceIDProvider(), "purpose": purpose])
     }
 
-    private func enroll(path: String, key: InstallationKey, recoveryKey: String?, loginLinkID: String? = nil, label: String?) async throws -> TokenResponse {
+    private func enroll(path: String, key: InstallationKey, recoveryKey: String?, loginLinkID: String? = nil, label: String?, acknowledgement: AccountChangeAcknowledgement? = nil) async throws -> TokenResponse {
         let challenge = try await challenge(purpose: "enroll")
         let proof = try key.challengeProof(nonce: challenge.nonce, purpose: "enroll", deviceID: deviceIDProvider(), now: now())
         var body: [String: Any] = [
@@ -1505,7 +1512,7 @@ final class ClientAuthManager: @unchecked Sendable {
         if let recoveryKey { body["recovery_key"] = recoveryKey }
         if let loginLinkID { body["login_link_id"] = loginLinkID }
         if let label { body["label"] = label }
-        return try await postPublic(path, body: body)
+        return try await postPublic(path, body: acknowledgement?.adding(to: body) ?? body)
     }
 
     // MARK: Sign-in by email (3.0.0)
@@ -1531,6 +1538,18 @@ final class ClientAuthManager: @unchecked Sendable {
         #else
         return "macos"
         #endif
+    }
+
+    /// Public rollout status contains no account data and grants no mutation permission.
+    func readAccountDataPolicy() async throws -> AccountDataPolicy {
+        guard let url = URL(string: "\(baseURL)/auth/account/policy") else { throw ClientAuthError.unavailable }
+        var request = URLRequest(url: url)
+        request.timeoutInterval = 20
+        identityHeaders(&request)
+        let (data, response) = try await session.data(for: request)
+        let status = (response as? HTTPURLResponse)?.statusCode ?? -1
+        guard (200...299).contains(status) else { throw mapError(status: status, data: data) }
+        return try JSONDecoder().decode(AccountDataPolicy.self, from: data)
     }
 
     /// Poll the link (`GET /api/auth/email/status`).
@@ -1560,9 +1579,9 @@ final class ClientAuthManager: @unchecked Sendable {
     /// Join the account that approved `loginLinkID` from an already enrolled device
     /// (`POST /api/auth/account/attach` with the link instead of a recovery key). The device
     /// ends up without a recovery key of its own; Settings offers to rotate one.
-    func attachToAccount(loginLinkID: String) async throws -> Bool {
+    func attachToAccount(loginLinkID: String, acknowledgement: AccountChangeAcknowledgement? = nil) async throws -> Bool {
         guard isEnrolled else { throw ClientAuthError.notEnrolled }
-        let (response, epoch): (AttachResponse, Int) = try await authorizedJSONTracking("POST", "/auth/account/attach", body: ["login_link_id": loginLinkID])
+        let (response, epoch): (AttachResponse, Int) = try await authorizedJSONTracking("POST", "/auth/account/attach", body: acknowledgement?.adding(to: ["login_link_id": loginLinkID]) ?? ["login_link_id": loginLinkID])
         let written = update(expectedEpoch: epoch, replaces: true) { credentials in
             credentials.recoveryKey = ""
             credentials.accessToken = response.accessToken
@@ -1578,7 +1597,7 @@ final class ClientAuthManager: @unchecked Sendable {
     }
 
     /// Enroll an unenrolled device into the account that approved `loginLinkID`.
-    func restoreAccount(loginLinkID: String, label: String? = nil) async throws {
+    func restoreAccount(loginLinkID: String, label: String? = nil, acknowledgement: AccountChangeAcknowledgement? = nil) async throws {
         rereadUnreadableCredential()
         if case .unreadable(.unreadable) = credentialState {
             throw ClientAuthError.keyUnavailable("credential_unreadable")
@@ -1586,7 +1605,7 @@ final class ClientAuthManager: @unchecked Sendable {
         if isEnrolled { throw ClientAuthError.alreadyEnrolled }
         let enrollmentEpoch = credentialGeneration
         let key = InstallationKey.generate()
-        let tokens = try await enroll(path: "/auth/account/restore", key: key, recoveryKey: nil, loginLinkID: loginLinkID, label: label)
+        let tokens = try await enroll(path: "/auth/account/restore", key: key, recoveryKey: nil, loginLinkID: loginLinkID, label: label, acknowledgement: acknowledgement)
         try storeEnrollment(key: key, recoveryKey: "", tokens: tokens, path: .restore, acknowledged: true, expectedEpoch: enrollmentEpoch)
         DebugLogger.shared.log(.app, "Device auth: account restored by email")
     }
@@ -1654,7 +1673,7 @@ final class ClientAuthManager: @unchecked Sendable {
 
     /// Create a new anonymous account. Returns the formatted recovery key.
     @discardableResult
-    func createAccount(label: String? = nil, acknowledged: Bool = false, allowDeviceRotation: Bool = false) async throws -> String {
+    func createAccount(label: String? = nil, acknowledged: Bool = false, allowDeviceRotation: Bool = false, acknowledgement: AccountChangeAcknowledgement? = nil) async throws -> String {
         if isEnrolled { throw ClientAuthError.alreadyEnrolled }
         let enrollmentEpoch = credentialGeneration
         let read = store.loadResult()
@@ -1673,7 +1692,7 @@ final class ClientAuthManager: @unchecked Sendable {
         guard writeDraft(key: key, recoveryKey: recoveryKey, path: .create, absenceConfirmed: absenceConfirmed) else { throw ClientAuthError.storage }
         let tokens: TokenResponse
         do {
-            tokens = try await enroll(path: "/auth/account/create", key: key, recoveryKey: recoveryKey, label: label)
+            tokens = try await enroll(path: "/auth/account/create", key: key, recoveryKey: recoveryKey, label: label, acknowledgement: acknowledgement)
         } catch ClientAuthError.deviceAlreadyEnrolled {
             emit("client_auth_create_conflict", level: .info, details: ["path": "create", "rotator": deviceIDRotator == nil ? "no" : "yes"])
             // The server already has an active installation under this device id with a key
@@ -1688,7 +1707,7 @@ final class ClientAuthManager: @unchecked Sendable {
             let rotated = deviceIDRotator()
             DebugLogger.shared.log(.app, "Device auth: device id already enrolled with another key; rotated to \(rotated.prefix(8))... and creating a fresh account")
             emit("client_auth_device_rotated", level: .warning, details: ["from": String(previous.prefix(8)), "to": String(rotated.prefix(8)), "path": "create"])
-            tokens = try await enroll(path: "/auth/account/create", key: key, recoveryKey: recoveryKey, label: label)
+            tokens = try await enroll(path: "/auth/account/create", key: key, recoveryKey: recoveryKey, label: label, acknowledgement: acknowledgement)
         }
         try storeEnrollment(key: key, recoveryKey: recoveryKey, tokens: tokens, path: .create, acknowledged: acknowledged, expectedEpoch: enrollmentEpoch)
         DebugLogger.shared.log(.app, "Device auth: account created")
@@ -1696,7 +1715,7 @@ final class ClientAuthManager: @unchecked Sendable {
     }
 
     /// Attach this installation to an existing account with its recovery key.
-    func restoreAccount(recoveryKeyInput: String, label: String? = nil) async throws {
+    func restoreAccount(recoveryKeyInput: String, label: String? = nil, acknowledgement: AccountChangeAcknowledgement? = nil) async throws {
         rereadUnreadableCredential()
         if case .unreadable(.unreadable) = credentialState { throw ClientAuthError.keyUnavailable("credential_unreadable") }
         if isEnrolled { throw ClientAuthError.alreadyEnrolled }
@@ -1705,7 +1724,7 @@ final class ClientAuthManager: @unchecked Sendable {
             throw ClientAuthError.invalidRecoveryKey
         }
         let key = InstallationKey.generate()
-        let tokens = try await enroll(path: "/auth/account/restore", key: key, recoveryKey: recoveryKey, label: label)
+        let tokens = try await enroll(path: "/auth/account/restore", key: key, recoveryKey: recoveryKey, label: label, acknowledgement: acknowledgement)
         // Restoring means the person already holds the key; no nudge needed.
         try storeEnrollment(key: key, recoveryKey: recoveryKey, tokens: tokens, path: .restore, acknowledged: true, expectedEpoch: enrollmentEpoch)
         DebugLogger.shared.log(.app, "Device auth: account restored")
@@ -1714,7 +1733,7 @@ final class ClientAuthManager: @unchecked Sendable {
     /// Silent one-time migration for an installation whose device record predates the
     /// backend cutoff. Generates the recovery key locally first; the server binds the
     /// existing device record to a new anonymous account.
-    func migrateLegacyDevice(label: String? = nil) async throws {
+    func migrateLegacyDevice(label: String? = nil, acknowledgement: AccountChangeAcknowledgement? = nil) async throws {
         if isEnrolled { throw ClientAuthError.alreadyEnrolled }
         let enrollmentEpoch = credentialGeneration
         let read = store.loadResult()
@@ -1726,7 +1745,7 @@ final class ClientAuthManager: @unchecked Sendable {
         guard writeDraft(key: key, recoveryKey: recoveryKey, path: .migrate, absenceConfirmed: absenceConfirmed) else { throw ClientAuthError.storage }
         let tokens: TokenResponse
         do {
-            tokens = try await enroll(path: "/auth/migrate", key: key, recoveryKey: recoveryKey, label: label)
+            tokens = try await enroll(path: "/auth/migrate", key: key, recoveryKey: recoveryKey, label: label, acknowledgement: acknowledgement)
         } catch ClientAuthError.deviceAlreadyEnrolled {
             emit("client_auth_create_conflict", level: .info, details: ["path": "migrate", "rotator": deviceIDRotator == nil ? "no" : "yes"])
             throw ClientAuthError.deviceAlreadyEnrolled
@@ -1838,6 +1857,24 @@ final class ClientAuthManager: @unchecked Sendable {
             refreshed = true
             return token
         }
+    }
+
+    /// Resolve a lost attach reply using this exact key, without replacing its generation.
+    func confirmCurrentAccount() async throws -> String {
+        let epoch = credentialGeneration
+        let tokens = try await grantChallenge()
+        guard let account = tokens.accountId, !account.isEmpty else { throw ClientAuthError.unavailable }
+        guard update(expectedEpoch: epoch, replaces: true, { credentials in
+            if credentials.accountID != account {
+                credentials.recoveryKey = ""
+                credentials.recoveryKeyAcknowledged = true
+            }
+            credentials.accountID = account
+            credentials.accessToken = tokens.accessToken
+            credentials.accessExpiresAt = now() + (tokens.expiresIn ?? 3600)
+            if let refresh = tokens.refreshToken { credentials.refreshToken = refresh }
+        }) else { throw ClientAuthError.notEnrolled }
+        return account
     }
 
     private func grantRefresh(_ refreshToken: String) async throws -> TokenResponse {
@@ -2026,12 +2063,12 @@ final class ClientAuthManager: @unchecked Sendable {
     /// and local meetings; only the account membership changes, and the server issues
     /// fresh tokens because access tokens are bound to the account. Returns `true` when
     /// the device actually moved, `false` when it was already on that account.
-    func attachToAccount(recoveryKeyInput: String) async throws -> Bool {
+    func attachToAccount(recoveryKeyInput: String, acknowledgement: AccountChangeAcknowledgement? = nil) async throws -> Bool {
         guard isEnrolled else { throw ClientAuthError.notEnrolled }
         guard let recoveryKey = ClientAuthCrypto.parseRecoveryKey(recoveryKeyInput) else {
             throw ClientAuthError.invalidRecoveryKey
         }
-        let (response, epoch): (AttachResponse, Int) = try await authorizedJSONTracking("POST", "/auth/account/attach", body: ["recovery_key": recoveryKey])
+        let (response, epoch): (AttachResponse, Int) = try await authorizedJSONTracking("POST", "/auth/account/attach", body: acknowledgement?.adding(to: ["recovery_key": recoveryKey]) ?? ["recovery_key": recoveryKey])
         let written = update(expectedEpoch: epoch, replaces: true) { credentials in
             credentials.recoveryKey = recoveryKey
             credentials.accessToken = response.accessToken
@@ -2147,6 +2184,7 @@ final class ManagedEnrollmentCoordinator {
         var event: (_ name: String, _ level: EventLevel, _ details: [String: String]) -> Void
         /// `DebugLogger.shared.log(.app, …)`.
         var log: (String) -> Void
+        var policyRefusal: (Error) -> Void = { _ in }
     }
 
     private let manager: ClientAuthManager
@@ -2178,7 +2216,7 @@ final class ManagedEnrollmentCoordinator {
     /// next managed action rather than surfaced as a gate, since managed features need the
     /// network anyway. Concurrent callers share one attempt.
     @discardableResult
-    func ensure(trigger: String) async -> Bool {
+    func ensure(trigger: String, acknowledgement: AccountChangeAcknowledgement? = nil) async -> Bool {
         manager.rereadUnreadableCredential(allowInteraction: trigger == "settings" || trigger == "explicit choice")
         if let message = manager.unreadableCredentialMessage {
             hooks.setError(message)
@@ -2232,7 +2270,7 @@ final class ManagedEnrollmentCoordinator {
         let attempt = Task<Bool, Never> { @MainActor [weak self] in
             guard let self else { return false }
             defer { self.task = nil }
-            return await self.perform(trigger: trigger)
+            return await self.perform(trigger: trigger, acknowledgement: acknowledgement)
         }
         task = attempt
         return await attempt.value
@@ -2250,7 +2288,7 @@ final class ManagedEnrollmentCoordinator {
         return "Too many sign-in attempts from this network. Try again after \(formatter.string(from: date))."
     }
 
-    private func perform(trigger: String) async -> Bool {
+    private func perform(trigger: String, acknowledgement: AccountChangeAcknowledgement?) async -> Bool {
         hooks.setEnrolling(true)
         defer { hooks.setEnrolling(false) }
         let label = hooks.deviceLabel()
@@ -2262,7 +2300,7 @@ final class ManagedEnrollmentCoordinator {
             if manager.accessChoiceReason != "continueAfterReset",
                defaults.string(forKey: "managedMigrationIneligible") != device || manager.accessChoiceReason == "continue" {
                 do {
-                    try await manager.migrateLegacyDevice(label: label)
+                    try await manager.migrateLegacyDevice(label: label, acknowledgement: acknowledgement)
                     hooks.event("client_auth_migrated", .info, [:])
                 } catch ClientAuthError.notEligibleForMigration {
                     guard manager.enrollmentDeviceID == device, manager.credentialGeneration == generation else { return false }
@@ -2277,7 +2315,7 @@ final class ManagedEnrollmentCoordinator {
                     return false
                 }
                 path = "create"
-                try await manager.createAccount(label: label, allowDeviceRotation: manager.accessChoiceReason == "continueAfterReset")
+                try await manager.createAccount(label: label, allowDeviceRotation: manager.accessChoiceReason == "continueAfterReset", acknowledgement: acknowledgement)
                 hooks.event("client_auth_created", .info, [:])
             }
             hooks.setError(nil)
@@ -2295,6 +2333,7 @@ final class ManagedEnrollmentCoordinator {
             manager.requireAccessChoice(reason: "deviceAlreadyEnrolled")
             hooks.setError("This device already belongs to an account. Sign in to restore it, or choose to set up this device again.")
         } catch {
+            hooks.policyRefusal(error)
             hooks.setError(error.localizedDescription)
             hooks.log("Managed enrollment FAILED (\(path), trigger=\(trigger)): \(error.localizedDescription)")
             hooks.event("client_auth_enrollment_failed", .warning, ["path": path])

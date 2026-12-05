@@ -270,10 +270,30 @@ enum AccountUITestHarness {
                     }
                 }
                 body = ["email": NSNull(), "pending": defaults.string(forKey: "pendingEmail") as Any? ?? NSNull()]
+            case "/api/auth/account/policy":
+                body = ["meeting_ownership": ["revision": 1, "ready": scenario == "accountData"],
+                        "integration_ownership": ["revision": 1, "ready": scenario == "accountData"]]
+                if scenario == "accountData" { body["data_ownership_policy"] = 1 }
             case "/api/auth/challenge": body = ["challenge_id": "fixture", "nonce": "fixture-nonce"]
             case "/api/auth/migrate":
                 status = 404; body = ["error": "device_not_eligible"]
             case "/api/auth/account/create", "/api/auth/account/restore":
+                if scenario == "accountData" {
+                    let data: Data
+                    if let bytes = request.httpBody { data = bytes }
+                    else if let stream = request.httpBodyStream {
+                        stream.open(); defer { stream.close() }
+                        var bytes = [UInt8](repeating: 0, count: 8192)
+                        let count = stream.read(&bytes, maxLength: bytes.count)
+                        data = count > 0 ? Data(bytes.prefix(count)) : Data()
+                    } else { data = Data() }
+                    let payload = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any]
+                    if payload?["account_change_policy"] as? Int != 1 {
+                        respond(status: 409, body: ["error": "account_policy_changed", "data_ownership_policy": 1,
+                            "meeting_ownership": ["revision": 1, "ready": true], "integration_ownership": ["revision": 1, "ready": true]])
+                        return
+                    }
+                }
                 if ProcessInfo.processInfo.environment["MINITI_UI_TEST_SCENARIO"] == "throttled" {
                     status = 429; body = ["error": "rate_limited"]; headers["Retry-After"] = "120"
                 } else if ["onboardingOffline", "homeOffline"].contains(scenario ?? "") || scenario?.hasPrefix("accountFallback") == true {
@@ -291,8 +311,13 @@ enum AccountUITestHarness {
             case "/api/session/end": body = ["accounting_version": 2, "accepted_duration_ms": 0, "minutes_used": 0,
                 "minutes_remaining": 500, "minutes_limit": 500, "tier": "free"]
             case "/api/usage": body = ["minutes_used": 0, "minutes_limit": 500, "resets_at": "2026-12-01T00:00:00Z", "tier": "free"]
-                if ["accountOwnership", "subscriptionElsewhere", "appStoreMacPlan"].contains(scenario ?? "") { body["account_owns"] = 1 }
+                if ["accountOwnership", "accountData", "subscriptionElsewhere", "appStoreMacPlan"].contains(scenario ?? "") { body["account_owns"] = 1 }
                 if scenario == "appStoreMacPlan" { body["app_store_subscription_ios_only"] = true }
+                if scenario == "accountData" {
+                    body["data_ownership_policy"] = 1
+                    body["meeting_ownership"] = ["revision": 1, "ready": true]
+                    body["integration_ownership"] = ["revision": 1, "ready": true]
+                }
             case "/api/apple/verify" where scenario == "subscriptionElsewhere":
                 status = 409; body = ["error": "subscription_owned_elsewhere"]
             case "/api/auth/account/devices/550e8400-e29b-41d4-a716-446655440000":

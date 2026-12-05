@@ -1328,7 +1328,8 @@ final class AppState: ObservableObject {
             setError: { [weak self] in self?.managedEnrollmentError = $0 },
             refreshStatus: { [weak self] in self?.refreshClientAuthStatus() },
             event: { [weak self] name, level, details in self?.enqueueDiagnosticEvent(name, category: .app, level: level, details: details) },
-            log: { DebugLogger.shared.log(.app, $0) }
+            log: { DebugLogger.shared.log(.app, $0) },
+            policyRefusal: { [weak self] in self?.consumeAccountPolicyRefusal($0) }
         )
     )
     }
@@ -12654,19 +12655,34 @@ final class AppState: ObservableObject {
     /// Restore a subscription using a Polar license key.
     // MARK: - Device-bound authorization (managed account)
 
+    @Published var accountDataPolicyRefusal: AccountDataPolicy?
+    @Published var accountPolicyReviewRequired = false
     @Published var needsManagedAccessChoice = false
     @Published var managedAccessIssue: String?
     @Published var enrollmentRetryAt: Date?
 
     @discardableResult
-    func continueWithoutSigningIn(resetUnreadable: Bool = false) async -> Bool {
+    func continueWithoutSigningIn(resetUnreadable: Bool = false, meetingChoice: AccountMeetingChoice? = nil) async -> Bool {
+        let acknowledgement: AccountChangeAcknowledgement?
+        do {
+            guard meetingChoice?.selectedIDs.isEmpty != false else { throw CloudSyncError.unavailable }
+            acknowledgement = try await prepareAccountMeetingChange(meetingChoice, targetHash: "create")
+        } catch {
+            consumeAccountPolicyRefusal(error)
+            managedEnrollmentError = error.localizedDescription
+            return false
+        }
         if resetUnreadable {
+            guard meetingOwnership.checkpointDeparture() else {
+                managedEnrollmentError = "Your local account state could not be saved. Try again before changing accounts."
+                return false
+            }
             guard clientAuthManager.canResetUnreadableCredentialByChoice else { return false }
             clientAuthManager.resetUnreadableCredentialByChoice()
         } else { clientAuthManager.chooseAnonymousAccess() }
         appMode = .managed
         refreshClientAuthStatus()
-        return await ensureManagedEnrollment(trigger: "explicit choice")
+        return await ensureManagedEnrollment(trigger: "explicit choice", acknowledgement: acknowledgement)
     }
 
     var canContinueSetupOffline: Bool {
@@ -12813,14 +12829,14 @@ final class AppState: ObservableObject {
     #endif
 
     @discardableResult
-    func ensureManagedEnrollment(trigger: String) async -> Bool {
+    func ensureManagedEnrollment(trigger: String, acknowledgement: AccountChangeAcknowledgement? = nil) async -> Bool {
         #if MINITI_TEST_HOST
         if let managedEnrollmentTestResult { return managedEnrollmentTestResult }
         #endif
         guard !ScreenshotMode.isActive else { return true }
         guard !Self.isRunningUnderXCTest || AccountUITestHarness.isActive else { return false }
         guard appMode == .managed else { return false }
-        return await enrollmentCoordinator.ensure(trigger: trigger)
+        return await enrollmentCoordinator.ensure(trigger: trigger, acknowledgement: acknowledgement)
     }
 
     /// Display metadata; a Mac computer name may identify its owner. Never log it.
@@ -12880,7 +12896,7 @@ final class AppState: ObservableObject {
     }
 
     /// Attach this installation to an existing account with its recovery key.
-    func restoreManagedAccount(recoveryKey: String) async -> Bool {
+    func restoreManagedAccount(recoveryKey: String, meetingChoice: AccountMeetingChoice? = nil) async -> Bool {
         guard !ScreenshotMode.isActive else { return true }
         guard await beginManagedAccountTransition(allowCredentialRepair: true) else { return false }
         defer { accountTransitionInFlight = false }
@@ -12895,17 +12911,25 @@ final class AppState: ObservableObject {
         // a deletion queued here could remove the other account's copy of a meeting that
         // shares the id (review 2026-10-26). Same-account repair keeps the bookkeeping.
         let accountBefore = cloudAccountID ?? manager.status.accountID
+        var acknowledgement: AccountChangeAcknowledgement?
+        let sourceAccount = clientAuthManager.status.accountID
         do {
+            let sameAccount = ClientAuthCrypto.parseRecoveryKey(recoveryKey) == clientAuthManager.revealRecoveryKey().flatMap(ClientAuthCrypto.parseRecoveryKey)
+            if meetingChoice != nil || accountPolicyReviewRequired || (!sameAccount && !clientAuthManager.keyNeedsReauthentication) {
+                acknowledgement = try await prepareAccountMeetingChange(meetingChoice, targetHash: Self.accountTransferTarget(ClientAuthCrypto.parseRecoveryKey(recoveryKey) ?? recoveryKey))
+            }
             if manager.keyNeedsReauthentication {
                 // The stored key failed: a fresh key proves the typed recovery key; the old
                 // credential stays until the server accepts it (review 2026-10-26).
-                try await manager.reauthenticate(recoveryKeyInput: recoveryKey, label: Self.managedDeviceLabel)
+                try await manager.reauthenticate(recoveryKeyInput: recoveryKey, label: Self.managedDeviceLabel, acknowledgement: acknowledgement)
+            } else if manager.isEnrolled && cloudOwnershipActive {
+                _ = try await manager.attachToAccount(recoveryKeyInput: recoveryKey, acknowledgement: acknowledgement)
             } else {
                 if manager.isEnrolled { try await manager.signOut() }
                 manager.discardDraft()
-                try await manager.restoreAccount(recoveryKeyInput: recoveryKey, label: Self.managedDeviceLabel)
+                try await manager.restoreAccount(recoveryKeyInput: recoveryKey, label: Self.managedDeviceLabel, acknowledgement: acknowledgement)
             }
-            if manager.status.accountID != accountBefore { cloudSync.resetBookkeeping() }
+            if manager.status.accountID != accountBefore || acknowledgement != nil { try finishAccountMeetingChange(acknowledgement) }
             refreshClientAuthStatus()
             if appMode == .managed { await refreshUsage() }
             return true
@@ -12914,6 +12938,8 @@ final class AppState: ObservableObject {
             refreshClientAuthStatus()
             return false
         } catch {
+            if await recoverAccountMeetingChange(acknowledgement, source: sourceAccount, error: error) { return true }
+            consumeAccountPolicyRefusal(error)
             managedEnrollmentError = error.localizedDescription
             refreshClientAuthStatus()
             return false
@@ -12923,24 +12949,31 @@ final class AppState: ObservableObject {
     /// Move this enrolled device to another account with that account's recovery key.
     /// Unlike restore this never signs the device out: usage, integrations, and the device
     /// id are untouched, and a Pro plan on the destination account applies here at once.
-    func attachManagedDevice(recoveryKey: String) async -> Bool {
+    func attachManagedDevice(recoveryKey: String, meetingChoice: AccountMeetingChoice? = nil) async -> Bool {
         guard !ScreenshotMode.isActive else { return true }
         guard await beginManagedAccountTransition(allowCredentialRepair: true) else { return false }
         defer { accountTransitionInFlight = false }
         managedEnrollmentError = nil
         let keyHadFailed = clientAuthManager.keyNeedsReauthentication
+        var acknowledgement: AccountChangeAcknowledgement?
+        let sourceAccount = clientAuthManager.status.accountID
         do {
+            let sameAccount = ClientAuthCrypto.parseRecoveryKey(recoveryKey) == clientAuthManager.revealRecoveryKey().flatMap(ClientAuthCrypto.parseRecoveryKey)
+            if meetingChoice != nil || accountPolicyReviewRequired || (!sameAccount && !clientAuthManager.keyNeedsReauthentication) {
+                acknowledgement = try await prepareAccountMeetingChange(meetingChoice, targetHash: Self.accountTransferTarget(ClientAuthCrypto.parseRecoveryKey(recoveryKey) ?? recoveryKey))
+            }
             if keyHadFailed {
                 // The enrolled Settings screen opens this sheet in move mode; after a key failure
                 // attach would sign with the key that just failed. Prove the typed key with a
                 // fresh one instead; the server re-binds the same account or refuses another
                 // (review 2026-10-26).
-                try await clientAuthManager.reauthenticate(recoveryKeyInput: recoveryKey, label: Self.managedDeviceLabel)
+                try await clientAuthManager.reauthenticate(recoveryKeyInput: recoveryKey, label: Self.managedDeviceLabel, acknowledgement: acknowledgement)
+            } else if !clientAuthManager.isEnrolled {
+                try await clientAuthManager.restoreAccount(recoveryKeyInput: recoveryKey, label: Self.managedDeviceLabel, acknowledgement: acknowledgement)
             } else {
-                _ = try await clientAuthManager.attachToAccount(recoveryKeyInput: recoveryKey)
+                _ = try await clientAuthManager.attachToAccount(recoveryKeyInput: recoveryKey, acknowledgement: acknowledgement)
             }
-            // The device's meetings now belong to the destination account: upload them there.
-            cloudSync.resetBookkeeping()
+            try finishAccountMeetingChange(acknowledgement)
             refreshClientAuthStatus()
             await loadManagedDevices()
             if appMode == .managed { await refreshUsage() }
@@ -12950,6 +12983,8 @@ final class AppState: ObservableObject {
             refreshClientAuthStatus()
             return false
         } catch {
+            if await recoverAccountMeetingChange(acknowledgement, source: sourceAccount, error: error) { return true }
+            consumeAccountPolicyRefusal(error)
             managedEnrollmentError = error.localizedDescription
             refreshClientAuthStatus()
             return false
@@ -13086,6 +13121,7 @@ final class AppState: ObservableObject {
         defer { accountTransitionInFlight = false }
         let cleared: Bool
         do {
+            if modelContext != nil, !meetingOwnership.checkpointDeparture() { throw CloudSyncError.unavailable }
             cleared = try await clientAuthManager.signOut()
         } catch {
             managedDevicesError = Self.signOutFailureMessage(for: error)
@@ -13123,6 +13159,7 @@ final class AppState: ObservableObject {
     func deleteManagedAccount() async -> Bool {
         let deletedAccountID = clientAuthManager.status.accountID
         do {
+            if modelContext != nil, !meetingOwnership.checkpointDeparture() { throw CloudSyncError.unavailable }
             let cleared = try await clientAuthManager.deleteAccount()
             guard cleared else {
                 refreshClientAuthStatus()

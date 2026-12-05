@@ -58,11 +58,11 @@ final class MeetingAccountCopies {
 
     /// Called after mint, before attach. Selection itself is supplied by the review, never inferred here.
     func prepare(ids: Set<UUID>, source: String, grant: MeetingExportGrant,
-                 folders: [UUID: MeetingFolder] = [:]) throws {
+                 folders: [UUID: MeetingFolder] = [:], targetHash: String? = nil) throws {
         guard !blocked, !ids.isEmpty, grant.expiresAt > Date() else { throw CloudSyncError.unavailable }
         let existing = try records()
         let rows = try ids.map { id -> Meeting in
-            guard let row = try meeting(id), row.endTime != nil, row.cloudOriginRaw != "downloaded",
+            guard let row = try meeting(id), row.endTime != nil, !row.syncExcluded, maySettle(row), row.cloudOriginRaw != "downloaded",
                   row.cloudAccountID == nil || row.cloudAccountID == source,
                   !existing.contains(where: { $0.sourceID == id && $0.state == "pending" }) else {
                 throw CloudSyncError.server(code: "copy_selection_changed", status: 0)
@@ -72,6 +72,7 @@ final class MeetingAccountCopies {
         try save {
             for row in rows {
                 let copy = MeetingAccountCopy(sourceID: row.id, sourceAccount: source, grantID: grant.id, expiresAt: grant.expiresAt)
+                copy.transferTargetHash = targetHash
                 if let id = row.folderID, let folder = folders[id], let data = try? JSONEncoder().encode(folder) {
                     copy.folderJSON = String(data: data, encoding: .utf8)
                 }
@@ -80,6 +81,11 @@ final class MeetingAccountCopies {
                 self.context.insert(copy)
             }
         }
+    }
+
+    func cancelUnbound(grant: String) throws {
+        let rows = try records().filter { $0.grantID == grant && $0.destinationAccount == nil && $0.state == "pending" }
+        try save { for row in rows { self.finish(row, as: "cancelled") } }
     }
 
     /// Only call after proving the account reached by this same transfer/grant.
@@ -105,7 +111,7 @@ final class MeetingAccountCopies {
         if !expired.isEmpty { try save { for copy in expired { copy.state = "expired"; copy.sentDocument = nil } } }
         var attempted = 0
         var unavailableGrants: Set<String> = []
-        for copy in pending where copy.state == "pending" && copy.destinationAccount == account {
+        for copy in pending where copy.state == "pending" && (copy.destinationAccount == account || (copy.destinationAccount == nil && copy.sourceAccount != account)) {
             if attempted >= 25 { break }
             if unavailableGrants.contains(copy.grantID) { continue }
             guard !Task.isCancelled, isCurrent() else { throw CloudSyncError.superseded }
@@ -146,9 +152,10 @@ final class MeetingAccountCopies {
                 }
                 return
             }
-            guard !Task.isCancelled, isCurrent(), copy.modelContext != nil, copy.destinationAccount == account else { throw CloudSyncError.superseded }
+            guard !Task.isCancelled, isCurrent(), copy.modelContext != nil, (copy.destinationAccount == nil || copy.destinationAccount == account) else { throw CloudSyncError.superseded }
             switch result {
             case .copied(let state):
+                if copy.destinationAccount == nil { try bind(grant: copy.grantID, destination: account) }
                 try settle(copy, state: state, account: account, preserveFolder: preserveFolder)
             case .alreadyPresent:
                 try save { self.finish(copy, as: "already_present") }
@@ -168,15 +175,19 @@ final class MeetingAccountCopies {
                    preserveFolder: (MeetingAccountCopy, Meeting) -> Bool = { _, _ in true }) throws -> Bool {
         if inboundIndex == nil || inboundAccount != account {
             let rows = try context.fetch(FetchDescriptor<MeetingAccountCopy>(predicate: #Predicate {
-                $0.destinationAccount == account && ($0.state == "pending" || $0.state == "expired")
+                $0.state == "pending" || $0.state == "expired"
             }))
-            inboundIndex = Dictionary(grouping: rows, by: \.destinationID)
+            inboundIndex = Dictionary(grouping: rows.filter { $0.destinationAccount == nil || $0.destinationAccount == account }, by: \.destinationID)
             inboundAccount = account
         }
         guard let rows = inboundIndex?[state.id], let copy = rows.first else { return false }
         guard !blocked else { throw CloudSyncError.unavailable }
         if rows.count != 1 {
             try save { for row in rows { self.finish(row, as: "unavailable"); row.notice = "copy_mapping_collision" } }
+            return true
+        }
+        if copy.destinationAccount == nil {
+            didDefer(state.id, copy.sourceID)
             return true
         }
         if state.deleted { try save { self.finish(copy, as: "unavailable") }; return true }
