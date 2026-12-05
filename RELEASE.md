@@ -1,6 +1,6 @@
 # Release Process
 
-Current availability, confirmed 2026-12-04: Mac and iOS 3.11.0 build 167 are public. iOS was released automatically on 2026-11-17 at 20:27:29 UTC; App Store Connect and the UK/US listings confirm availability. Both signed-device smoke checks passed and Ian waived the remaining manual owner QA. Subscription ownership is still in device mode, confirmed by a read-only production check on 2026-12-04. The [3.11.0 remaining rollout work](docs/releases/3.11.0.md#remaining-rollout-work) owns the ownership switch and observation follow-ups. Ian authorized 3.12.0 build 171 publication on 5 December after local testing; the current execution record is the [3.12.0 checklist](docs/releases/3.12.0.md#publication-5-december-2026). Account and registry rollout remain separate.
+Current availability, 2026-12-05: Mac 3.12.0 build 171 is published; iOS build 171 is waiting for App Review and 3.11.0 build 167 remains public until App Store availability is confirmed. The [3.12 checklist](docs/releases/3.12.0.md#publication-5-december-2026) owns publication evidence. Account/registry rollout remains separate.
 
 Authoritative 10-step runbook for shipping Miniti. For repo context, start with [AGENTS.md](AGENTS.md). For distribution detail, see [docs/reference/distribution.md](docs/reference/distribution.md). For per-lane detail, see [fastlane/RUNBOOK.md](fastlane/RUNBOOK.md).
 
